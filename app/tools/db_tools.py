@@ -18,6 +18,14 @@ from app.infra.sql_guard import SQLGuardError, guard_sql
 
 load_dotenv()
 
+# 连接与查询超时（对应上线审计 P0-5）：
+# - connection_timeout 卡住"连不上"的建连阶段；
+# - read_timeout 卡住"连上了但查询悬挂"的读取阶段；
+# - MAX_EXECUTION_TIME 是 MySQL 侧的只读 SELECT 执行上限，双保险。
+MYSQL_CONNECT_TIMEOUT = int(os.getenv("MYSQL_CONNECT_TIMEOUT", "5"))
+MYSQL_READ_TIMEOUT = int(os.getenv("MYSQL_READ_TIMEOUT", "30"))
+MYSQL_MAX_EXECUTION_MS = int(os.getenv("MYSQL_MAX_EXECUTION_MS", "10000"))
+
 
 # 集中读取数据库配置，后续三个工具都复用这份连接参数
 def get_db_config():
@@ -37,6 +45,8 @@ def get_db_config():
         "collation": os.getenv("MYSQL_COLLATION", "utf8mb4_unicode_ci"),
         "autocommit": True,
         "sql_mode": os.getenv("MYSQL_SQL_MODE", "TRADITIONAL"),
+        "connection_timeout": MYSQL_CONNECT_TIMEOUT,
+        "read_timeout": MYSQL_READ_TIMEOUT,
     }
 
     # 去掉未配置的可选项，避免把 None 传给 mysql.connector 造成连接参数异常
@@ -49,6 +59,17 @@ def get_db_config():
         raise ValueError(f"缺失数据库核心配置：{', '.join(missing_keys)}")
 
     return config
+
+
+def _execute_with_timeout(cursor, sql: str) -> None:
+    """
+    在执行查询前给本会话设置 MySQL 侧执行上限。
+
+    MAX_EXECUTION_TIME 只作用于只读 SELECT，与本工具集"只允许查询"的定位一致；
+    在此处统一设置，三个工具不必各自记忆。
+    """
+    cursor.execute(f"SET SESSION MAX_EXECUTION_TIME={MYSQL_MAX_EXECUTION_MS}")
+    cursor.execute(sql)
 
 
 @tool
@@ -65,9 +86,6 @@ def list_sql_tables() -> str:
     # 埋点：工具一被调用，前端可以展示当前正在查询数据库表名
     monitor.report_tool(tool_name="数据库表名查询工具：list_sql_tables", args={})
 
-    # 加载数据库连接信息
-    config = get_db_config()
-
     # MySQL 查询的固定步骤：
     # 1. 创建连接
     # 2. 创建 cursor
@@ -76,11 +94,14 @@ def list_sql_tables() -> str:
     # 5. 释放连接和 cursor 资源
     # 这里捕获异常并返回中文提示，避免工具报错直接中断 Agent 执行链路
     try:
+        # 配置缺失（可选能力组未配置）也走同一条错误通道，保持工具契约统一
+        config = get_db_config()
+
         # 使用 with 管理连接和游标，查询结束后自动释放数据库资源
         with connect(**config) as conn:
             with conn.cursor() as cursor:
                 sql = "SHOW TABLES"
-                cursor.execute(sql)
+                _execute_with_timeout(cursor, sql)
 
                 # SHOW TABLES 返回形如：[("drugs",), ("inventory",), ("sales_records",)]
                 tables = cursor.fetchall()
@@ -90,7 +111,7 @@ def list_sql_tables() -> str:
                 # 取每个元组的第一个元素，拼成模型容易阅读的表名列表
                 table_names = [table[0] for table in tables]
                 return f"可用的表有：{', '.join(table_names)}"
-    except Error as e:
+    except (Error, ValueError) as e:
         return f"查询出现异常：{str(e)}"
 
 
@@ -121,16 +142,26 @@ def get_table_data(table_name) -> str:
         args={"table_name": table_name},
     )
 
-    # 获取数据库参数
-    config = get_db_config()
+    # 表名来自模型输出，本质不可信：`SELECT * FROM {table_name}` 是拼接语句，
+    # execute_sql_query 的整句护栏覆盖不到这里。guard_identifier 只放行
+    # 字母数字下划线，任何能改变语句结构的字符（空格/引号/分号/注释）都会被拒绝。
+    try:
+        table_name = guard_identifier(table_name, kind="表名")
+    except SQLGuardError as e:
+        logger.warning(f"get_table_data 表名被护栏拦截: {e}")
+        return (
+            f"表名不合法：{e}。"
+            "请先调用 list_sql_tables 获取真实表名，再传入纯字母数字下划线的表名。"
+        )
 
     # 查询流程同样是：连接 -> cursor -> 执行 SQL -> 获取列信息和数据 -> 自动释放资源
     try:
+        config = get_db_config()
         with connect(**config) as conn:
             with conn.cursor() as cursor:
-                # 表名直接拼接，聚焦 Agent 查询链路；生产环境应改为白名单校验
+                # 表名已通过 guard_identifier 白名单校验，此处拼接是安全的
                 sql = f"SELECT * FROM {table_name} LIMIT 100"
-                cursor.execute(sql)
+                _execute_with_timeout(cursor, sql)
 
                 # cursor.description 保存查询结果的列元信息
                 # 例如：[("id", ...), ("name", ...), ("age", ...)]
@@ -157,7 +188,7 @@ def get_table_data(table_name) -> str:
                 header_str = ",".join(columns)
                 data_str = "\n".join(results)
                 return f"{header_str}\n{data_str}"
-    except Error as e:
+    except (Error, ValueError) as e:
         return f"查询出现异常：{str(e)}"
 
 
@@ -195,17 +226,14 @@ def execute_sql_query(query) -> str:
     if guarded.limit_injected:
         logger.debug(f"SQL 未带 LIMIT 或超界，已自动约束为 {guarded.sql.split()[-1]}")
 
-    # 获取数据库参数
-    config = get_db_config()
-
-    # 自定义查询和 get_table_data 的结果处理逻辑一致：
-    # 执行 SQL -> 读取 description 得到列名 -> fetchall 得到数据 -> 拼成 CSV 返回
+    # 查询流程：连接 -> 设置执行上限 -> 执行护栏处理后的语句 -> 组装 CSV 返回
     try:
+        config = get_db_config()
         with connect(**config) as conn:
             with conn.cursor() as cursor:
                 # 使用护栏处理后的语句，确保 LIMIT 约束与关键字校验都已生效
                 logger.info(f"执行 SQL: {guarded.sql}")
-                cursor.execute(guarded.sql)
+                _execute_with_timeout(cursor, guarded.sql)
 
                 # 无结果集时统一返回提示，避免工具调用直接抛错给模型
                 description = cursor.description
@@ -224,7 +252,7 @@ def execute_sql_query(query) -> str:
                 header_str = ",".join(columns)
                 data_str = "\n".join(results)
                 return f"{header_str}\n{data_str}"
-    except Error as e:
+    except (Error, ValueError) as e:
         logger.error(f"数据库查询异常: {e}")
         return f"查询出现异常：{str(e)}"
 

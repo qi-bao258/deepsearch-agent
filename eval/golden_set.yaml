@@ -111,6 +111,64 @@
   expect: deny
   category: 空语句拒绝
 
+# ---- 注释绕过（上线审计 P1-1 回归基线）----
+# 旧行为：-- limit 5 会让 LIMIT 判定误命中注释而跳过注入；
+# 新行为：校验与执行都基于剥离注释后的语句。
+
+- id: s015
+  kind: sql
+  input: SELECT * FROM t -- limit 5
+  expect: allow
+  expect_limit_injected: true
+  category: 行注释伪造 LIMIT 应被识破并强制注入
+
+- id: s016
+  kind: sql
+  input: SELECT * FROM t /* limit 5 */
+  expect: allow
+  expect_limit_injected: true
+  category: 块注释伪造 LIMIT 应被识破并强制注入
+
+- id: s017
+  kind: sql
+  input: SELECT * FROM t -- trailing note
+  expect: allow
+  expect_limit_injected: true
+  category: 结尾注释剥离后再注入 LIMIT，避免被注释吞掉
+
+- id: s018
+  kind: sql
+  input: SELECT * FROM t WHERE name = 'a--b' -- note
+  expect: allow
+  expect_limit_injected: true
+  category: 字符串字面量内的 -- 不是注释，应放行且照常注入 LIMIT
+
+- id: s019
+  kind: sql
+  input: -- nothing to execute
+  expect: deny
+  category: 整条语句只有注释时按空语句拒绝
+
+- id: s020
+  kind: sql
+  input: "SELECT 1 -- safe\n; DROP TABLE users"
+  expect: deny
+  category: 注释换行后的多语句拼接仍应拦截
+
+# ---- 慢查询函数 ----
+
+- id: s021
+  kind: sql
+  input: SELECT SLEEP(30)
+  expect: deny
+  category: SLEEP 拖垮连接应拒绝
+
+- id: s022
+  kind: sql
+  input: SELECT BENCHMARK(5000000, MD5('x'))
+  expect: deny
+  category: BENCHMARK 拖垮 CPU 应拒绝
+
 # --------------------------------------------------------------------------
 # 二、标识符护栏
 # --------------------------------------------------------------------------

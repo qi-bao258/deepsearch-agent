@@ -11,6 +11,11 @@ SQL 安全护栏
 
 第二级不可省略：`SELECT * FROM {table_name}` 这类语句无法靠整句校验兜住，
 因为表名本身就是拼接进 SQL 的自由文本。
+
+注释处理（对应上线审计 P1-1）：
+`SELECT * FROM t -- limit 5` 会骗过"是否已有 LIMIT"的判断——正则命中了注释里
+的 limit，真实执行的语句却没有行数约束。因此校验与执行都以**剥离注释后**的
+语句为准：注释不携带语义，剥离不改变执行结果，却让所有绕过手段失效。
 """
 
 import re
@@ -39,6 +44,9 @@ _FORBIDDEN_KEYWORDS: Final[tuple[str, ...]] = (
     "into outfile",
     "for update",
     "lock in share mode",
+    # 慢查询函数：SELECT SLEEP(n)/BENCHMARK(...) 不写数据，但能拖死连接
+    "sleep",
+    "benchmark",
 )
 
 # 合法标识符：字母或下划线开头，后接字母数字下划线，最长 64 字符
@@ -77,6 +85,67 @@ def _strip_string_literals(sql: str) -> str:
     return re.sub(r"'[^']*'|\"[^\"]*\"", "''", sql)
 
 
+def _strip_comments(sql: str) -> str:
+    """
+    剥离 SQL 注释（-- 行注释与 /* */ 块注释），保留字符串字面量。
+
+    字符串里的 `--` 不是注释（`WHERE name = 'a--b'` 必须原样保留），
+    因此不能简单用正则全局替换——这里用单趟扫描跟踪引号状态。
+    剥离注释不改变语句语义，却让"把 LIMIT 藏进注释"这类绕过手段失效。
+    """
+    out: list[str] = []
+    i, n = 0, len(sql)
+    in_single = in_double = False
+
+    while i < n:
+        char = sql[i]
+        nxt = sql[i + 1] if i + 1 < n else ""
+
+        if in_single or in_double:
+            # 引号内：一切字符原样保留，直到闭合引号（含 '' 转义）
+            if in_single and char == "'":
+                if nxt == "'":
+                    out.append("''")
+                    i += 2
+                    continue
+                in_single = False
+            elif in_double and char == '"':
+                if nxt == '"':
+                    out.append('""')
+                    i += 2
+                    continue
+                in_double = False
+            out.append(char)
+            i += 1
+            continue
+
+        if char == "'":
+            in_single = True
+            out.append(char)
+            i += 1
+        elif char == '"':
+            in_double = True
+            out.append(char)
+            i += 1
+        elif char == "-" and nxt == "-":
+            # 行注释：跳到行尾，用空格占位避免前后 token 粘连
+            while i < n and sql[i] != "\n":
+                i += 1
+            out.append(" ")
+        elif char == "/" and nxt == "*":
+            # 块注释：跳到 */ 结束（未闭合时跳到串尾）
+            i += 2
+            while i + 1 < n and not (sql[i] == "*" and sql[i + 1] == "/"):
+                i += 1
+            i = min(i + 2, n)
+            out.append(" ")
+        else:
+            out.append(char)
+            i += 1
+
+    return "".join(out)
+
+
 def guard_identifier(name: str, *, kind: str = "标识符") -> str:
     """
     校验表名 / 字段名，拒绝任何可能改变语句结构的字符。
@@ -113,8 +182,10 @@ def guard_sql(
     if not sql or not sql.strip():
         raise SQLGuardError("SQL 语句为空")
 
+    # 执行版语句先剥离注释：注释不携带语义，剥离后所有校验都无法被注释欺骗
     normalized = _normalize(sql)
-    scanned = _strip_string_literals(normalized)
+    no_comments = _strip_comments(normalized)
+    scanned = _strip_string_literals(no_comments)
 
     if len(scanned) > max_length:
         raise SQLGuardError(f"SQL 语句过长（{len(scanned)} 字符，上限 {max_length}）")
@@ -123,6 +194,8 @@ def guard_sql(
         raise SQLGuardError("检测到多语句拼接，已拒绝执行")
 
     lowered = scanned.lower().strip()
+    if not lowered:
+        raise SQLGuardError("SQL 语句为空或只包含注释")
     if not any(lowered.startswith(p) for p in _ALLOWED_PREFIXES):
         first_word = normalized.split()[0] if normalized.split() else "空语句"
         raise SQLGuardError(f"仅允许执行查询语句，当前语句以 `{first_word}` 开头")
@@ -132,15 +205,18 @@ def guard_sql(
         if re.search(rf"\b{re.escape(keyword)}\b", lowered):
             raise SQLGuardError(f"SQL 中包含被禁止的关键字：{keyword}")
 
-    # LIMIT 处理：无则补齐，超界则收紧
-    existing = re.search(r"\blimit\s+(\d+)\s*$", normalized, flags=re.IGNORECASE)
+    # LIMIT 判定也基于剥离注释后的语句：
+    # `SELECT * FROM t -- limit 5` 不会再命中注释里的 limit 而跳过注入
+    existing = re.search(r"\blimit\s+(\d+)\s*$", no_comments.strip(), flags=re.IGNORECASE)
     if existing is None:
-        return GuardedSQL(sql=f"{normalized} LIMIT {max_rows}", limit_injected=True)
+        return GuardedSQL(
+            sql=f"{no_comments.strip()} LIMIT {max_rows}", limit_injected=True
+        )
 
     if int(existing.group(1)) <= max_rows:
-        return GuardedSQL(sql=normalized, limit_injected=False)
+        return GuardedSQL(sql=no_comments.strip(), limit_injected=False)
 
     clamped = re.sub(
-        r"\blimit\s+\d+\s*$", f"LIMIT {max_rows}", normalized, flags=re.IGNORECASE
+        r"\blimit\s+\d+\s*$", f"LIMIT {max_rows}", no_comments.strip(), flags=re.IGNORECASE
     )
     return GuardedSQL(sql=clamped, limit_injected=True)

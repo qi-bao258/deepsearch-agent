@@ -1,8 +1,13 @@
-# DeepSearch Agents 本地 MySQL 业务数据库
+# DeepSearch Agents 本地栈：MySQL 业务库 + 后端 API
 #
-# 运行位置：在 docker 目录执行 docker compose up -d。
-# 首次启动时，mysql/mysql.sql 会被官方镜像自动导入到 deepsearch_db。
+# 运行位置：在 docker 目录执行 docker compose up -d --build。
+# 首次启动时，mysql/mysql.sql 会被官方镜像自动导入到 deepsearch_db，
+# 并创建只读应用账号 agent_ro（仅 SELECT，见 mysql.sql 末尾说明）。
 # 如果数据卷已存在，MySQL 不会重复执行初始化脚本，需要重建 volume 才会重新导入。
+#
+# 数据持久化（对应上线审计 P1-12）：
+# output / updated / logs / 知识库文档均挂 volume，容器重建不丢产物。
+# 需要更换知识库文档时直接替换 kb_docs volume 或改用宿主机目录绑定挂载。
 
 name: deepsearch-agents
 
@@ -24,7 +29,7 @@ services:
       - --sql-mode=TRADITIONAL
     ports:
       # .env.example 默认使用 3307，避免和本机已有 MySQL 的 3306 端口冲突
-      - "${MYSQL_PORT:-3306}:3306"
+      - "${MYSQL_PORT:-3307}:3306"
     volumes:
       - deepsearch_mysql_data:/var/lib/mysql
       # 只读挂载初始化 SQL，容器首次创建数据目录时会自动执行
@@ -40,5 +45,36 @@ services:
       retries: 10
       start_period: 30s
 
+  backend:
+    build:
+      # Dockerfile 在仓库根目录，compose 文件在 docker/ 子目录
+      context: ..
+      dockerfile: Dockerfile
+    image: deepsearch-agent:latest
+    container_name: deepsearch-backend
+    restart: unless-stopped
+    env_file:
+      - ../.env
+    environment:
+      # 容器网络内访问数据库走服务名，覆盖 .env 里的 localhost
+      MYSQL_HOST: mysql
+    ports:
+      - "8000:8000"
+    volumes:
+      # 会话产物、上传附件与日志落 volume，容器重建不丢失
+      - app_output:/app/app/output
+      - app_updated:/app/app/updated
+      - app_logs:/app/logs
+      # 知识库文档：默认复用镜像内置示例文档；要热更新文档可改为绑定挂载：
+      # - ../docs/knowledge_base:/app/docs/knowledge_base
+      - kb_docs:/app/docs/knowledge_base
+    depends_on:
+      mysql:
+        condition: service_healthy
+
 volumes:
   deepsearch_mysql_data:
+  app_output:
+  app_updated:
+  app_logs:
+  kb_docs:

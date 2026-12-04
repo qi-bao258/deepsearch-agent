@@ -32,7 +32,12 @@ def generate_markdown(
     :param path: 可选保存路径；通常由运行时工作目录指令约束为相对路径
     :return: 文件生成结果说明
     """
-    monitor.report_tool("Markdown文档生成工具", {"写入的文本内容": content})
+    # 上报只含文件名与长度（P1-8）：完整正文走 WS 事件流会撑大前端
+    # 事件缓冲（MAX_EVENTS=120），也会把敏感内容带进监控与日志
+    monitor.report_tool(
+        "Markdown文档生成工具",
+        {"filename": filename, "content_length": len(content)},
+    )
     if not filename.endswith(".md"):
         filename += ".md"
 

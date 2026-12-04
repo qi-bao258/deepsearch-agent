@@ -27,9 +27,11 @@ frontend/dist/
 frontend/.vite/
 
 # 版本控制与文档
+# 注意：docs/knowledge_base 需要随镜像分发（Dockerfile COPY），
+# 只排除不需要的图片资源；*.md 只影响根目录与文档，不含知识库 PDF
 .git/
 .git-backup/
 .gitignore
 .vscode/
-docs/
+docs/images/
 *.md

@@ -4,14 +4,24 @@ FastAPI 接口层与项目闭环入口
 负责承接前端的任务提交、任务取消、文件上传/下载、输出文件列表查询和
 WebSocket 长连接。HTTP 接口只做轻量调度，真正的 DeepAgents 执行放到后台
 任务中；执行进度、工具调用和最终结果由 monitor 按 thread_id 推送给前端。
+
+安全与稳定性约束（对应上线审计 P0-1 / P0-3 / P0-6 / P0-7 / P1-10）：
+- thread_id 在 /api/task、/api/upload、/ws 三处统一走正则白名单，杜绝目录穿越；
+- 可选 Bearer Token 鉴权（APP_AUTH_TOKEN 助理账号 / ADMIN_TOKEN 管理员账号）：留空=未启用（仅限本机调试），
+  配置后所有 /api 与 /ws 强制校验；助理账号对知识库管理端点（/api/kb/*）一律 403；
+- 并发任务上限（MAX_CONCURRENT_TASKS）与 query 长度上限，防止配额被刷爆；
+- 启动时集中校验配置，缺什么一次性报全；停机时取消后台任务并等待退出；
+- 同一会话重复提交时先等旧任务退出，避免新旧任务并发写同一目录。
 """
 
 import asyncio
 import os
+import re
+import threading
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import List
+from typing import List, Optional
 
 import uvicorn
 from fastapi import (
@@ -31,10 +41,129 @@ from pydantic import BaseModel
 from app.agent.main_agent import run_deep_agent
 from app.api.monitor import manager
 from app.infra.log import logger
+from app.infra.settings import (
+    KB_UPLOAD_MAX_SIZE,
+    KB_UPLOAD_REQUIRE_AUTH,
+    validate_settings,
+)
+from app.knowledge import local_kb
 
 # 单个上传文件的大小上限（50 MB）。
 # 没有上限时，一个超大文件就能占满磁盘或拖垮请求处理。
 MAX_UPLOAD_SIZE = 50 * 1024 * 1024
+
+# ---- 任务接口的安全与限流参数（均可通过环境变量覆盖）----
+# query 长度上限：超长输入只会撑爆上下文与费用，不带来信息量
+MAX_TASK_QUERY_LENGTH = int(os.getenv("MAX_TASK_QUERY_LENGTH", "4000"))
+# 全局并发任务上限：每个任务都会占用 LLM 配额与事件循环
+MAX_CONCURRENT_TASKS = int(os.getenv("MAX_CONCURRENT_TASKS", "3"))
+# 同一会话被重复提交时，等待旧任务退出的时间（秒）
+TASK_REPLACE_WAIT_SECONDS = float(os.getenv("TASK_REPLACE_WAIT_SECONDS", "2.0"))
+# 固定 Bearer Token；留空表示不启用鉴权（仅限本机调试场景）。
+# 双账号角色体系：ADMIN_TOKEN 是管理员（全部权限，含知识库管理等敏感操作），
+# APP_AUTH_TOKEN 是助理账号（仅基础研搜检索类任务，KB 端点全部 403）。
+# 兼容旧部署：未配置 ADMIN_TOKEN 时，APP_AUTH_TOKEN 持有者即管理员。
+AUTH_TOKEN = os.getenv("APP_AUTH_TOKEN", "").strip()
+ADMIN_TOKEN = os.getenv("ADMIN_TOKEN", "").strip()
+# 允许的前端来源，逗号分隔；生产环境必须收敛到实际域名
+CORS_ALLOW_ORIGINS = [
+    origin.strip()
+    for origin in os.getenv("CORS_ALLOW_ORIGINS", "http://localhost:5173").split(",")
+    if origin.strip()
+]
+
+# thread_id 白名单：字母数字下划线连字符，长度 1-64。
+# 它会参与 output/session_{thread_id} 目录拼接、WS 路由与 checkpointer key，
+# 任何路径成分（/ \ ..）都等价于目录穿越入口，必须在这层挡住。
+_THREAD_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+
+def _valid_thread_id(thread_id: str) -> bool:
+    """thread_id 是否通过白名单校验"""
+    return bool(thread_id) and bool(_THREAD_ID_PATTERN.match(thread_id))
+
+
+# ---------------------------------------------------------------------------
+# 双账号角色体系（RBAC 简化版）
+#
+# admin（ADMIN_TOKEN）：全部操作权限，含知识库上传/重建等敏感操作；
+# assistant（APP_AUTH_TOKEN）：仅基础研搜检索类任务——提问、上传会话附件、
+#   查看与下载自己的任务产物；知识库管理端点（/api/kb/*）一律 403。
+# 角色由所持 token 决定，不自建用户表/注册登录（见 docs 的权限评估结论）。
+# ---------------------------------------------------------------------------
+
+ROLE_ADMIN = "admin"
+ROLE_ASSISTANT = "assistant"
+
+# 参与鉴权校验的全部 token（去空）
+VALID_TOKENS = {t for t in (AUTH_TOKEN, ADMIN_TOKEN) if t}
+
+
+def _resolve_role(bearer_header: str) -> str:
+    """
+    由 Authorization 头解析账号角色
+
+    仅在鉴权启用（VALID_TOKENS 非空）且中间件已确认 token 合法后调用。
+    """
+    if ADMIN_TOKEN and bearer_header == f"Bearer {ADMIN_TOKEN}":
+        return ROLE_ADMIN
+    if AUTH_TOKEN and bearer_header == f"Bearer {AUTH_TOKEN}":
+        # 旧部署兼容：未配置 ADMIN_TOKEN 时基础账号即管理员
+        return ROLE_ASSISTANT if ADMIN_TOKEN else ROLE_ADMIN
+    # 理论不可达（中间件已先行校验），保守按最低权限处理
+    return ROLE_ASSISTANT
+
+
+def _request_role(request: Request) -> str:
+    """从 request.state 取角色；中间件未覆盖的路径默认最低权限"""
+    return getattr(request.state, "role", ROLE_ASSISTANT)
+
+
+# 知识库分类名白名单：中英文、数字、下划线、连字符，长度 1-40。
+# 分类名会拼成 KB_ROOT 下的子目录路径，"." "/" "\\" 等路径成分
+# 一律不允许出现，从源头杜绝目录穿越。
+_KB_CATEGORY_PATTERN = re.compile(r"^[\w\-]{1,40}$", re.UNICODE)
+
+
+def _safe_upload_name(filename: Optional[str]) -> Optional[str]:
+    """
+    客户端提供的文件名清洗：只取最后一段，剥离全部目录成分
+
+    file.filename 完全由客户端提供，传 "../../app/config.py" 就能覆盖源码；
+    Path(...).name 是第一道防线。清洗失败返回 None。
+    """
+    safe_name = Path(filename or "").name
+    if not safe_name or safe_name in {".", ".."}:
+        return None
+    return safe_name
+
+
+async def _save_uploaded_file(file: UploadFile, target_path: Path, max_size: int) -> int:
+    """
+    分块写入上传文件并返回字节数；超限立即中断并清理残片
+
+    调用方负责先完成文件名清洗（_safe_upload_name）与落盘路径越界确认。
+    """
+    size = 0
+    try:
+        with target_path.open("wb") as buffer:
+            while chunk := await file.read(1024 * 1024):
+                size += len(chunk)
+                if size > max_size:
+                    buffer.close()
+                    target_path.unlink(missing_ok=True)
+                    raise UploadError(
+                        f"文件 {target_path.name} 超过 {max_size // 1024 // 1024} MB 上限",
+                        code=FILE_ERROR,
+                    )
+                buffer.write(chunk)
+    except UploadError:
+        raise
+    except Exception as e:
+        logger.exception(f"上传文件写入失败: {target_path.name}")
+        target_path.unlink(missing_ok=True)
+        raise UploadError(f"文件写入失败: {e}", code=FILE_ERROR) from e
+    return size
 
 
 @asynccontextmanager
@@ -42,13 +171,52 @@ async def lifespan(_app: FastAPI):
     """
     服务生命周期入口。
 
-    启动时绑定当前事件循环到 WebSocket 管理器，确保后台 Agent 任务可以把
-    monitor 事件投递回 FastAPI 所在的 loop。
+    启动：
+    1. 集中校验配置（P0-7）——缺失的必需变量一次性报全，而不是启动后逐个崩；
+       可选能力组（知识库/数据库）缺失只降级并告警，不阻断启动。
+    2. 绑定当前事件循环到 WebSocket 管理器，确保后台 Agent 任务可以把
+       monitor 事件投递回 FastAPI 所在的 loop。
+
+    停机（P0-6 短期）：
+    取消所有仍在执行的后台任务并等待退出，避免容器停止时留下半写文件。
     """
+    report = validate_settings()
+    if report["required_missing"]:
+        raise RuntimeError(
+            f"启动失败，缺失必需环境变量：{', '.join(report['required_missing'])}。"
+            "请对照 .env.example 补齐后重启。"
+        )
+    for group, configured in report["groups"].items():
+        if not configured:
+            logger.warning(
+                f"可选能力组「{group}」配置不完整，对应的子智能体调用将返回"
+                "可读错误提示，其余功能不受影响"
+            )
+
+    if not VALID_TOKENS:
+        logger.warning(
+            "APP_AUTH_TOKEN / ADMIN_TOKEN 均未配置，接口鉴权未启用——"
+            "仅限本机调试使用，对外部署前必须配置（见 .env.example）"
+        )
+    elif AUTH_TOKEN and not ADMIN_TOKEN:
+        logger.warning(
+            "仅配置 APP_AUTH_TOKEN：该账号按旧部署兼容规则视为管理员；"
+            "如需区分管理员/助理账号，请同时配置 ADMIN_TOKEN"
+        )
+
     loop = asyncio.get_running_loop()
     manager.set_loop(loop)
-    print(f"[Server] WebSocket Manager bound to loop: {id(loop)}")
+    logger.info(f"WebSocket Manager bound to loop: {id(loop)}")
     yield
+
+    # 优雅停机：给后台任务发取消信号，最多等待 10 秒
+    pending = [task for task in active_tasks.values() if not task.done()]
+    for task in pending:
+        task.cancel()
+    if pending:
+        done, still_running = await asyncio.wait(pending, timeout=10.0)
+        for task in still_running:
+            logger.warning(f"停机时任务未能退出，可能留下半写文件: {task}")
 
 
 # 当前文件位于 app/api/server.py，运行时目录统一收敛到 app 目录
@@ -68,21 +236,54 @@ output_dir.mkdir(exist_ok=True)
 updated_dir = project_root / "updated"
 updated_dir.mkdir(exist_ok=True)
 
-# 前后端分别本地启动，这里放开跨域以便 Vite 页面直接调用 API
+# 跨域来源收敛到实际前端地址（P0-3）：通配符 + credentials 的组合
+# 会被浏览器拒绝，也等于把接口暴露给任意来源的页面
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=CORS_ALLOW_ORIGINS,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
 
+@app.middleware("http")
+async def auth_middleware(request: Request, call_next):
+    """
+    可选 Bearer Token 鉴权与角色解析（P0-3 / RBAC）。
+
+    APP_AUTH_TOKEN / ADMIN_TOKEN 任一配置后，所有 /api 前缀接口都要求携带
+    `Authorization: Bearer <token>`；/health 探针不参与鉴权，
+    避免负载均衡器因缺 token 把实例判死。
+    校验通过后按 token 解析账号角色（admin / assistant）写入 request.state，
+    供 KB 等敏感端点做权限校验。WebSocket 在连接处理里用 query 参数做同一校验。
+    """
+    if request.method == "OPTIONS":
+        # CORS 预检请求（浏览器自动发出）按规范不携带凭据，若在此拦截会
+        # 导致所有带 Authorization 头的 API 请求被浏览器判定为跨域失败。
+        # 直接放行给内层 CORSMiddleware 应答，角色按最低权限占位。
+        request.state.role = ROLE_ASSISTANT
+        return await call_next(request)
+
+    if VALID_TOKENS and request.url.path.startswith("/api"):
+        header = request.headers.get("authorization", "")
+        if header not in {f"Bearer {token}" for token in VALID_TOKENS}:
+            return JSONResponse(
+                status_code=401,
+                content={"code": 40100, "message": "未授权：缺少或错误的 Bearer Token"},
+            )
+        request.state.role = _resolve_role(header)
+    else:
+        # 鉴权未启用（本机调试）：视为管理员，KB 写端点另有 503 红线兜底
+        request.state.role = ROLE_ADMIN
+    return await call_next(request)
+
+
 class TaskRequest(BaseModel):
     """前端启动任务时提交的请求体。"""
 
     query: str
-    thread_id: str = None
+    thread_id: Optional[str] = None
 
 
 # 业务错误码：前端按 code 做分支，message 只用于展示。
@@ -122,6 +323,33 @@ def _forget_task(thread_id: str, task: asyncio.Task) -> None:
         active_tasks.pop(thread_id, None)
 
 
+async def _retire_old_task(thread_id: str) -> None:
+    """
+    取消同 thread_id 的旧任务并短暂等待其退出（P1-10）。
+
+    只发 cancel 不等待的话，旧任务可能仍在写同一个 session 目录，
+    与新任务交错产生半写文件。等不到就记录告警后放行——
+    目录本身按会话隔离，最坏情况是产物被覆盖，不再是数据竞争。
+    """
+    old_task = active_tasks.get(thread_id)
+    if not old_task or old_task.done():
+        if old_task:
+            _forget_task(thread_id, old_task)
+        return
+
+    old_task.cancel()
+    done, still_running = await asyncio.wait({old_task}, timeout=TASK_REPLACE_WAIT_SECONDS)
+    for task in done:
+        # 取出已结束任务的异常，避免 asyncio 的"异常未被读取"告警
+        if not task.cancelled() and task.exception():
+            logger.debug(f"被替换的旧任务异常退出: {task.exception()}")
+    if still_running:
+        logger.warning(
+            f"thread_id={thread_id} 旧任务 {TASK_REPLACE_WAIT_SECONDS}s 内未退出，"
+            "可能与新任务并发写同一会话目录"
+        )
+
+
 @app.get("/health", tags=["ops"])
 async def health():
     """
@@ -138,25 +366,38 @@ async def readiness():
     """
     就绪探针。
 
-    关键外部依赖（LLM、Embedding、Tavily、MySQL）全部通过环境变量配置。
-    这里只校验配置是否齐备，不发真实请求：既能拦住「漏填配置导致必然失败」
-    这类最常见的部署问题，又不会让探针本身变成外部服务的压力来源。
+    基于 app/infra/settings.py 的集中配置清单：必需变量（LLM、Tavily）齐全才
+    判 ready；可选能力组（知识库、MySQL）单独上报状态，让"功能降级"可见。
+    只校验配置是否齐备，不发真实请求：既能拦住「漏填配置导致必然失败」这类
+    最常见的部署问题，又不会让探针本身变成外部服务的压力来源。
     """
-    required = ["OPENAI_API_KEY", "OPENAI_BASE_URL", "LLM_QWEN_MAX"]
-    checks = {key: bool(os.getenv(key)) for key in required}
-    ready = all(checks.values())
+    report = validate_settings()
+    ready = not report["required_missing"]
 
     if not ready:
-        missing = [k for k, v in checks.items() if not v]
-        logger.warning(f"就绪检查未通过，缺失配置: {missing}")
+        logger.warning(f"就绪检查未通过，缺失配置: {report['required_missing']}")
 
     return JSONResponse(
         status_code=200 if ready else 503,
         content={
             "status": "ready" if ready else "not_ready",
-            "dependencies": checks,
+            "required_missing": report["required_missing"],
+            "optional_groups": report["groups"],
         },
     )
+
+
+@app.get("/api/auth/whoami", tags=["ops"])
+async def whoami(request: Request):
+    """
+    当前账号角色查询（前端据此显隐知识库管理等管理员入口）
+
+    :return: {"role": "admin" | "assistant", "auth_enabled": bool}
+    """
+    return {
+        "role": _request_role(request),
+        "auth_enabled": bool(VALID_TOKENS),
+    }
 
 
 @app.post("/api/task")
@@ -167,15 +408,36 @@ async def run_task(request: TaskRequest):
     HTTP 请求只负责创建后台协程并立即返回，后续执行轨迹、子智能体调用和最终
     答案都会由 monitor 通过 `/ws/{thread_id}` 推送给同一会话的前端。
     """
-    thread_id = request.thread_id or str(uuid.uuid4())
+    query = (request.query or "").strip()
+    if not query:
+        raise HTTPException(status_code=400, detail="query 不能为空")
+    if len(query) > MAX_TASK_QUERY_LENGTH:
+        raise HTTPException(
+            status_code=400,
+            detail=f"query 超过 {MAX_TASK_QUERY_LENGTH} 字符上限，请精简任务描述",
+        )
 
-    # 同一个 thread_id 只保留一个活跃任务，新任务会先取消旧任务，避免并发写同一会话目录
-    old_task = active_tasks.get(thread_id)
-    if old_task and not old_task.done():
-        old_task.cancel()
+    thread_id = request.thread_id or str(uuid.uuid4())
+    # thread_id 会拼进 session 目录路径，白名单校验是第一道防线（P0-1）
+    if not _valid_thread_id(thread_id):
+        raise HTTPException(
+            status_code=400,
+            detail="thread_id 非法：仅允许字母、数字、下划线、连字符，长度 1-64",
+        )
+
+    # 全局并发上限（P0-3）：每个任务都消耗 LLM 配额与执行资源
+    running_count = sum(1 for task in active_tasks.values() if not task.done())
+    if running_count >= MAX_CONCURRENT_TASKS:
+        raise HTTPException(
+            status_code=429,
+            detail=f"当前并发任务已达上限（{MAX_CONCURRENT_TASKS}），请稍后重试或取消已有任务",
+        )
+
+    # 同一会话重复提交：先取消并等待旧任务退出，再启动新任务（P1-10）
+    await _retire_old_task(thread_id)
 
     # create_task 把长耗时 Agent 执行交给事件循环，接口本身不用等待最终结果
-    task = asyncio.create_task(run_deep_agent(request.query, thread_id))
+    task = asyncio.create_task(run_deep_agent(query, thread_id))
     active_tasks[thread_id] = task
     task.add_done_callback(lambda finished_task: _forget_task(thread_id, finished_task))
 
@@ -226,12 +488,13 @@ async def upload_files(files: List[UploadFile] = File(...), thread_id: str = For
         files (List[UploadFile]): 文件对象列表。
         thread_id (str): 关联的任务会话 ID。
     """
-    # thread_id 直接参与目录拼接，必须先校验：
+    # thread_id 直接参与目录拼接，白名单校验是第一道防线（P0-1）：
     # `..` 会让 updated/session_../escape 落到 updated 之外。
-    if not thread_id:
-        raise UploadError("thread_id 不能为空", code=INVALID_PARAM)
-    if "/" in thread_id or "\\" in thread_id or ".." in thread_id:
-        raise UploadError("thread_id 含非法字符", code=INVALID_PARAM)
+    if not _valid_thread_id(thread_id):
+        raise UploadError(
+            "thread_id 为空或含非法字符（仅允许字母、数字、下划线、连字符，长度 1-64）",
+            code=INVALID_PARAM,
+        )
 
     # 上传文件先按会话隔离保存，避免不同任务读取到彼此的附件
     target_dir = updated_dir / f"session_{thread_id}"
@@ -239,10 +502,9 @@ async def upload_files(files: List[UploadFile] = File(...), thread_id: str = For
 
     saved_files = []
     for file in files:
-        # file.filename 完全由客户端提供：传 "../../app/config.py" 就能覆盖源码。
-        # Path(...).name 只取最后一段，剥离掉所有目录成分。
-        safe_name = Path(file.filename or "").name
-        if not safe_name or safe_name in {".", ".."}:
+        # file.filename 完全由客户端提供：清洗与越界确认缺一不可（P0-1）
+        safe_name = _safe_upload_name(file.filename)
+        if not safe_name:
             logger.warning(f"跳过非法文件名: {file.filename!r}")
             continue
 
@@ -253,27 +515,7 @@ async def upload_files(files: List[UploadFile] = File(...), thread_id: str = For
             logger.warning(f"拒绝越界的上传路径: {file_path}")
             continue
 
-        # 分块写入并累计大小，超限立即中断并清理残片
-        size = 0
-        try:
-            with file_path.open("wb") as buffer:
-                while chunk := await file.read(1024 * 1024):
-                    size += len(chunk)
-                    if size > MAX_UPLOAD_SIZE:
-                        buffer.close()
-                        file_path.unlink(missing_ok=True)
-                        limit_mb = MAX_UPLOAD_SIZE // 1024 // 1024
-                        raise UploadError(
-                            f"文件 {safe_name} 超过 {limit_mb} MB 上限",
-                            code=FILE_ERROR,
-                        )
-                    buffer.write(chunk)
-        except UploadError:
-            raise
-        except Exception as e:
-            logger.exception(f"上传文件写入失败: {safe_name}")
-            raise UploadError(f"文件写入失败: {e}", code=FILE_ERROR) from e
-
+        size = await _save_uploaded_file(file, file_path, MAX_UPLOAD_SIZE)
         saved_files.append(safe_name)
         logger.info(f"上传完成 name={safe_name} size={size}")
 
@@ -366,6 +608,254 @@ async def list_files(path: str):
     return {"files": files}
 
 
+# ---------------------------------------------------------------------------
+# 知识库管理端点（/api/kb/*）：文档上传、重建触发与进度查询
+#
+# 设计要点（对应 docs/kb-upload-design.md）：
+# - 上传只落盘 + 预检，不触发重建：把重建成本从"下一次倒霉的查询"收回到
+#   显式的管理动作，旧索引在重建完成前继续服务，检索不中断；
+# - 重建跑在后台线程，进度通过 GET /api/kb/rebuild/status 轮询（2s 间隔）；
+# - 写端点的权限红线：KB_UPLOAD_REQUIRE_AUTH=true 且 APP_AUTH_TOKEN 未配置
+#   时直接 503，杜绝无鉴权的公开写接口。
+# ---------------------------------------------------------------------------
+
+
+def _kb_access_guard(request: Request) -> None:
+    """
+    KB 全端点管理员专属（RBAC）：助理账号访问/读取/操作知识库一律 403
+
+    设计要求"助理账号禁止访问、读取、编辑、删除或以其他方式处理知识库"，
+    因此不只写端点受限，GET 类端点同样拦截。
+    """
+    if _request_role(request) != ROLE_ADMIN:
+        raise HTTPException(
+            status_code=403,
+            detail="无权限：知识库管理仅限管理员账号（admin）使用，如需操作请联系管理员",
+        )
+
+
+def _kb_write_guard() -> None:
+    """KB 写端点权限红线：要求接口鉴权已启用，否则拒绝服务"""
+    if KB_UPLOAD_REQUIRE_AUTH and not AUTH_TOKEN:
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                "知识库写操作已禁用：请先配置 APP_AUTH_TOKEN 启用接口鉴权"
+                "（如确需本机免 token 调试，可设 KB_UPLOAD_REQUIRE_AUTH=0）"
+            ),
+        )
+
+
+def _kb_iter_documents() -> List[Path]:
+    """遍历知识库目录中的可索引文档（与 build_chunks/_fingerprint 同一过滤规则）"""
+    root = local_kb.KB_ROOT
+    if not root.exists():
+        return []
+    result: List[Path] = []
+    for path in sorted(root.rglob("*")):
+        if not path.is_file() or path.suffix.lower() not in local_kb.SUPPORTED_SUFFIXES:
+            continue
+        if local_kb.INDEX_DIR in path.parents or path.name.startswith("."):
+            continue
+        result.append(path)
+    return result
+
+
+def _kb_category_of(path: Path) -> str:
+    """文档所属分类：一级子目录名；直接放在 KB_ROOT 下记为「未分类」"""
+    root = local_kb.KB_ROOT
+    if path.parent == root:
+        return "未分类"
+    return path.relative_to(root).parts[0]
+
+
+def _kb_parse_precheck(path: Path, suffix: str) -> str:
+    """
+    解析预检：试解析上传文档，失败或全文少于 10 字时返回拒绝原因
+
+    扫描件 PDF、空文档在这里被拦下，避免入库后既占指纹又检索不到内容。
+    """
+    try:
+        pages = local_kb.read_document(path)
+    except Exception as exc:
+        return f"解析失败：{exc}"
+    total_chars = sum(len(text.strip()) for _, text in pages)
+    if total_chars < 10:
+        if suffix == ".pdf":
+            return "PDF 无可提取文本，可能是扫描件，无法参与知识库检索"
+        return "文档内容为空或过少（少于 10 字）"
+    return ""
+
+
+@app.get("/api/kb/categories")
+async def kb_categories(request: Request):
+    """分类列表 + 各分类文档数（直接扫描目录，不依赖索引是否新鲜）"""
+    _kb_access_guard(request)
+    counter: dict[str, int] = {}
+    for path in _kb_iter_documents():
+        category = _kb_category_of(path)
+        counter[category] = counter.get(category, 0) + 1
+    return {
+        "categories": [
+            {"name": name, "docs": count}
+            for name, count in sorted(counter.items())
+        ]
+    }
+
+
+@app.get("/api/kb/documents")
+async def kb_documents(request: Request):
+    """已入库文档清单；indexed 标记该文档是否包含在最近一次索引中"""
+    _kb_access_guard(request)
+    indexed_sources: set[str] = set()
+    try:
+        _, chunks = local_kb.load_index()
+        indexed_sources = {c.source for c in chunks}
+    except Exception:
+        pass  # 索引缺失/过期时全部标记为未索引，不影响清单展示
+
+    docs = []
+    for path in _kb_iter_documents():
+        stat = path.stat()
+        docs.append(
+            {
+                "name": path.name,
+                "category": _kb_category_of(path),
+                "size": stat.st_size,
+                "mtime": stat.st_mtime,
+                "indexed": path.name in indexed_sources,
+            }
+        )
+    return {"documents": docs}
+
+
+@app.post("/api/kb/documents")
+async def kb_upload_documents(
+    request: Request,
+    files: List[UploadFile] = File(...),
+    category: str = Form("未分类"),
+    overwrite: bool = Form(False),
+):
+    """
+    上传文档到知识库（multipart）
+
+    全过校验才 os.replace 成正式文件，拒绝的文件不会污染知识库目录（"." 开头文件不参与索引）。
+    """
+    _kb_access_guard(request)
+    _kb_write_guard()
+
+    category = (category or "").strip()
+    if not _KB_CATEGORY_PATTERN.match(category):
+        raise UploadError(
+            "分类名非法：仅允许中英文、数字、下划线、连字符，长度 1-40",
+            code=INVALID_PARAM,
+        )
+    target_dir = local_kb.KB_ROOT / category
+    target_dir.mkdir(parents=True, exist_ok=True)
+    if not target_dir.resolve().is_relative_to(local_kb.KB_ROOT.resolve()):
+        raise UploadError("分类目录越界", code=INVALID_PARAM)
+
+    accepted: List[str] = []
+    rejected: List[dict] = []
+    for file in files:
+        safe_name = _safe_upload_name(file.filename)
+        if not safe_name:
+            rejected.append({"name": file.filename or "", "reason": "非法文件名"})
+            continue
+
+        suffix = Path(safe_name).suffix.lower()
+        if suffix not in local_kb.SUPPORTED_SUFFIXES:
+            rejected.append(
+                {
+                    "name": safe_name,
+                    "reason": (
+                        f"不支持的格式 {suffix or '（无后缀）'}，仅支持 "
+                        + "、".join(sorted(local_kb.SUPPORTED_SUFFIXES))
+                    ),
+                }
+            )
+            continue
+
+        final_path = target_dir / safe_name
+        if not final_path.resolve().is_relative_to(target_dir.resolve()):
+            rejected.append({"name": safe_name, "reason": "落盘路径越界"})
+            continue
+
+        # 先写临时文件（"." 开头，不参与指纹与索引），校验全过再转正
+        tmp_path = target_dir / f".tmp_{safe_name}"
+        try:
+            size = await _save_uploaded_file(file, tmp_path, KB_UPLOAD_MAX_SIZE)
+        except UploadError as exc:
+            rejected.append({"name": safe_name, "reason": exc.message})
+            continue
+
+        # 重复检测：同名同大小视为同一文档；overwrite=true 时直接覆盖。
+        # 同名不同大小默认放行（视为文档修订版）
+        if final_path.exists() and not overwrite and final_path.stat().st_size == size:
+            tmp_path.unlink(missing_ok=True)
+            rejected.append(
+                {"name": safe_name, "reason": "同名同大小的文档已存在（如需覆盖请勾选覆盖模式）"}
+            )
+            continue
+
+        reason = _kb_parse_precheck(tmp_path, suffix)
+        if reason:
+            tmp_path.unlink(missing_ok=True)
+            rejected.append({"name": safe_name, "reason": reason})
+            continue
+
+        os.replace(tmp_path, final_path)
+        accepted.append(safe_name)
+        logger.info(f"知识库文档入库 category={category} name={safe_name} size={size}")
+
+    return {
+        "accepted": accepted,
+        "rejected": rejected,
+        "rebuild_required": bool(accepted),
+    }
+
+
+def _run_kb_rebuild() -> None:
+    """后台线程体：执行重建并记录日志；状态与错误已写入状态机"""
+    try:
+        stats = local_kb.rebuild_index(nonblocking=True)
+        logger.info(f"知识库索引重建完成: {stats}")
+    except local_kb.RebuildInProgressError as exc:
+        logger.warning(f"知识库重建跳过（已有重建在执行）：{exc}")
+    except Exception as exc:
+        # 状态机已在 rebuild_index 内部置为 failed + last_error，这里只记日志
+        logger.exception(f"知识库索引重建失败: {exc}")
+
+
+@app.post("/api/kb/rebuild")
+async def kb_rebuild(request: Request):
+    """
+    触发后台重建索引
+
+    已有重建在执行时返回 409（幂等：失败后重新触发即可重试）。
+    重建与 _ensure_index 的自动重建共用 local_kb 的全局互斥锁，不会双跑。
+    """
+    _kb_access_guard(request)
+    _kb_write_guard()
+    if local_kb.rebuild_running():
+        raise HTTPException(status_code=409, detail="知识库索引正在重建中，请稍后再试")
+
+    thread = threading.Thread(target=_run_kb_rebuild, daemon=True, name="kb-rebuild")
+    thread.start()
+    return {"status": "building"}
+
+
+@app.get("/api/kb/rebuild/status")
+async def kb_rebuild_status(request: Request):
+    """
+    重建进度查询（前端 building 期间每 2s 轮询）
+
+    返回状态机快照：status/progress/stage/docs/chunks/last_error。
+    """
+    _kb_access_guard(request)
+    return local_kb.rebuild_status()
+
+
 @app.websocket("/ws/{thread_id}")
 async def websocket_endpoint(websocket: WebSocket, thread_id: str):
     """
@@ -374,8 +864,19 @@ async def websocket_endpoint(websocket: WebSocket, thread_id: str):
     连接建立后，ConnectionManager 会用 thread_id 保存 WebSocket。monitor 后续
     发送事件时只需要按 thread_id 查找连接，就能把进度推给对应页面。循环中的
     receive_text 用于接收前端心跳，避免连接空闲断开。
+
+    鉴权（P0-3 / RBAC）：鉴权启用后，前端需在连接 URL 上携带 ?token=<token>，
+    管理员与助理账号的 token 均可建立连接（任务事件流对两类账号都必需）。
     """
-    print(f"会话向我们发起了请求，要求建立连接：{thread_id} 对应：{websocket}")
+    # 鉴权失败在握手阶段即拒绝，不进入事件循环
+    if VALID_TOKENS and websocket.query_params.get("token") not in VALID_TOKENS:
+        await websocket.close(code=1008, reason="未授权：token 缺失或错误")
+        return
+
+    # thread_id 与 /api/task 保持同一条白名单（P0-1）
+    if not _valid_thread_id(thread_id):
+        await websocket.close(code=1008, reason="thread_id 非法")
+        return
 
     # 连接建立后立即按 thread_id 注册，monitor 后续才能把事件定向推给当前页面
     await manager.connect(websocket, thread_id)

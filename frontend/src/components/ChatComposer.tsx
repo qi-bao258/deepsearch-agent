@@ -1,6 +1,5 @@
 import {
   PaperClipOutlined,
-  PlusOutlined,
   SendOutlined,
   StopOutlined
 } from "@ant-design/icons";
@@ -12,7 +11,6 @@ interface ChatComposerProps {
   isCancelling: boolean;
   isRunning: boolean;
   isUploading: boolean;
-  onNewSession: () => void;
   onCancel: () => void;
   onQueryChange: (value: string) => void;
   onSubmit: () => void;
@@ -52,7 +50,6 @@ export function ChatComposer({
   isRunning,
   isUploading,
   onCancel,
-  onNewSession,
   onQueryChange,
   onStagedItemsChange,
   onSubmit,
@@ -123,15 +120,6 @@ export function ChatComposer({
 
         <div className="composer-toolbar">
           <div className="composer-left-actions">
-            <Tooltip title="新建会话">
-              <Button
-                aria-label="新建会话"
-                className="composer-icon-button"
-                icon={<PlusOutlined />}
-                onClick={onNewSession}
-                shape="circle"
-              />
-            </Tooltip>
             <Upload
               beforeUpload={() => false}
               fileList={[]}

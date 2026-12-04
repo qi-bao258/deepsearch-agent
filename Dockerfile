@@ -54,6 +54,11 @@ COPY --from=builder --chown=appuser:appuser /app/.venv /app/.venv
 
 COPY --chown=appuser:appuser app ./app
 COPY --chown=appuser:appuser pyproject.toml ./
+# 知识库示例文档随镜像分发（对应上线审计 P1-12）：
+# 此前镜像不含 docs/knowledge_base，容器内知识库助手永远返回"没有任何文档"。
+# 生产环境建议改为 volume 挂载，便于不重建镜像更新文档；索引为运行时产物，
+# 由 .dockerignore 排除，首次任务时自动构建。
+COPY --chown=appuser:appuser docs/knowledge_base ./docs/knowledge_base
 
 # 运行时目录必须在切到 appuser 之前建好并改属主。
 # 关键点：server.py 在**模块导入期**就执行 output_dir.mkdir() / updated_dir.mkdir()，
@@ -71,4 +76,8 @@ EXPOSE 8000
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
     CMD python -c "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/health/ready', timeout=3).status == 200 else 1)"
 
-CMD ["uvicorn", "app.api.server:app", "--host", "0.0.0.0", "--port", "8000"]
+# workers 必须为 1（对应上线审计 P0-6）：InMemorySaver、active_tasks 与
+# WebSocket 连接表都是进程内状态，多 worker 会导致事件推不到前端。
+# timeout-graceful-shutdown 给后台 Agent 任务留出优雅退出窗口，
+# 与 server.py lifespan 里的停机钩子配合，避免留下半写文件。
+CMD ["uvicorn", "app.api.server:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "1", "--timeout-graceful-shutdown", "30"]

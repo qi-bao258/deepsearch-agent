@@ -615,3 +615,21 @@ VALUES
 -- 50. 口服补液盐
 (50, '2025-06-18', 1500, 8.00, 12000.00, '哈尔滨儿童医院', '东北区', '哈尔滨南岗销售部'),
 (50, '2025-12-22', 2600, 7.80, 20280.00, '全国基层医疗配送中心', '全国', '公司大客户部');
+
+
+-- --------------------------------------------------------------------------
+-- 只读应用账号（对应上线审计 P0-2）
+--
+-- 应用侧（.env 的 MYSQL_USER）改用 agent_ro：数据库工具执行的是模型生成的
+-- SQL，账号只授予 SELECT，即使护栏被绕过也无法写库或读 mysql 系统库。
+-- 这里使用与 root 同级的演示默认密码 agent_ro_pwd，正式部署时请先执行
+-- ALTER USER 'agent_ro'@'%' IDENTIFIED BY '<新密码>'; 完成轮换，
+-- 并同步修改 .env 的 MYSQL_PASSWORD。
+--
+-- 首次初始化（数据卷为空）时由镜像自动执行；已有数据卷需手工补执行：
+--   docker exec -it deepsearch-mysql sh -c 'mysql -uroot -p"$MYSQL_ROOT_PASSWORD" < /dev/stdin' < 拼接本段
+-- --------------------------------------------------------------------------
+
+CREATE USER IF NOT EXISTS 'agent_ro'@'%' IDENTIFIED BY 'agent_ro_pwd';
+GRANT SELECT ON deepsearch_db.* TO 'agent_ro'@'%';
+FLUSH PRIVILEGES;

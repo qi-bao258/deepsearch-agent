@@ -28,8 +28,14 @@ from pathlib import Path
 
 import yaml
 
-from app.infra.sql_guard import SQLGuardError, guard_identifier, guard_sql
-from app.utils.path_utils import PathSecurityError, resolve_path
+# 兼容 `python eval/run_eval.py` 直跑：脚本文件方式运行时 cwd 不在 sys.path，
+# 而以 `python -m eval.run_eval` / pytest 方式运行则天然可导入，此兜底无副作用
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+from app.infra.sql_guard import SQLGuardError, guard_identifier, guard_sql  # noqa: E402
+from app.utils.path_utils import PathSecurityError, resolve_path  # noqa: E402
 
 # 安全护栏是确定性规则：任何一条既有判定被改变都属于回归。
 # 因此门槛取 100%，区别于模糊质量的召回率门槛。

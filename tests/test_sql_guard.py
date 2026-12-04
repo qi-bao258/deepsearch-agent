@@ -87,6 +87,70 @@ class TestLimitEnforcement:
         assert "999999" not in result.sql
 
 
+class TestCommentBypass:
+    """注释绕过（对应上线审计 P1-1 的回归用例）
+
+    旧行为：`SELECT * FROM t -- limit 5` 会让 LIMIT 正则命中注释里的 limit，
+    误判为"已有 LIMIT"而跳过注入，真实执行时没有行数约束。
+    新行为：校验与执行都基于剥离注释后的语句。
+    """
+
+    def test_line_comment_cannot_fake_limit(self):
+        """行注释里的 limit 不再骗过行数判定，且注入的 LIMIT 真实生效"""
+        result = guard_sql("SELECT * FROM t -- limit 5")
+        assert result.limit_injected is True
+        # 执行版语句里不能残留注释，否则注入的 LIMIT 会被注释吞掉
+        assert "--" not in result.sql
+        assert result.sql.rstrip().endswith("LIMIT 1000")
+
+    def test_block_comment_cannot_fake_limit(self):
+        """块注释同样剥离后注入 LIMIT"""
+        result = guard_sql("SELECT * FROM t /* limit 5 */")
+        assert result.limit_injected is True
+        assert "/*" not in result.sql
+        assert "*/" not in result.sql
+
+    def test_trailing_comment_is_stripped_before_injection(self):
+        """结尾注释会被剥离，注入的 LIMIT 不会被注释吞掉"""
+        result = guard_sql("SELECT * FROM t -- trailing note")
+        assert result.limit_injected is True
+        assert "--" not in result.sql
+        assert result.sql.rstrip().endswith("LIMIT 1000")
+
+    def test_comment_inside_string_literal_is_preserved(self):
+        """字符串字面量里的 -- 不是注释，必须原样保留"""
+        result = guard_sql("SELECT * FROM t WHERE name = 'a--b' -- note")
+        assert "'a--b'" in result.sql
+        assert result.limit_injected is True
+
+    def test_only_comment_is_rejected(self):
+        """整条语句只有注释时按空语句拒绝"""
+        with pytest.raises(SQLGuardError):
+            guard_sql("-- nothing to execute")
+
+    def test_stacked_statement_hidden_by_comment_is_rejected(self):
+        """注释无法藏住分号后的第二条语句"""
+        with pytest.raises(SQLGuardError, match="多语句"):
+            guard_sql("SELECT 1 -- safe\n; DROP TABLE orders")
+
+
+class TestSlowFunctionRejection:
+    """慢查询函数拦截"""
+
+    @pytest.mark.parametrize(
+        "sql",
+        [
+            "SELECT SLEEP(30)",
+            "SELECT BENCHMARK(5000000, MD5('x'))",
+            "select sleep(1) from drugs",
+        ],
+    )
+    def test_rejects_sleep_and_benchmark(self, sql):
+        """SLEEP / BENCHMARK 不写数据但能拖死连接，一律拒绝"""
+        with pytest.raises(SQLGuardError):
+            guard_sql(sql)
+
+
 class TestIdentifierGuard:
     """表名/字段名校验"""
 

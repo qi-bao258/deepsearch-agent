@@ -127,6 +127,28 @@ class ToolMonitor:
         """报告任务最终结果"""
         self._emit("task_result", "任务执行完成", {"result": result})
 
+    def report_task_started(self, thread_id: str) -> None:
+        """报告任务已开始执行（终态事件状态机的起点）"""
+        self._emit("task_started", "任务已开始执行", {"thread_id": thread_id})
+
+    def report_task_finished(
+        self,
+        status: str,
+        result: str = "",
+        message: str = "",
+    ) -> None:
+        """
+        报告任务终态。
+
+        这是前端停止"任务进行中"状态的唯一依据，四种 status 必定出现其一：
+        success / failed / cancelled / timeout。无论任务怎么结束，本事件必发。
+        """
+        self._emit(
+            "task_finished",
+            f"任务已结束：{status}",
+            {"status": status, "result": result, "message": message},
+        )
+
     def report_task_cancelled(self) -> None:
         """报告任务已被用户取消"""
         self._emit("task_cancelled", "任务已取消")
