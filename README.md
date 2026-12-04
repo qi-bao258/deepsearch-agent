@@ -11,7 +11,7 @@
 ![FastAPI](https://img.shields.io/badge/FastAPI-WebSocket-009688.svg?logo=fastapi&logoColor=white)
 ![License](https://img.shields.io/badge/license-MIT-blue.svg)
 
-[快速开始](#quick-start) • [核心能力](#features) • [系统架构](#architecture) • [技术实现](#implementation) • [接口契约](#api)
+[快速开始](#quick-start) • [核心能力](#features) • [功能截图](#screenshots) • [系统架构](#architecture) • [技术实现](#implementation) • [接口契约](#api)
 
 </div>
 
@@ -53,6 +53,48 @@
   - 通过 `thread_id` 与 `session_dir` 区分任务，`ContextVar` 让深层工具也能拿到当前会话身份和文件目录，避免并发任务互相污染。
 - **清晰的工程分层**
   - `DeepAgents + FastAPI + WebSocket + React` 四层解耦，智能体层、工具层、服务层、文件层职责分明。
+
+<a id="screenshots"></a>
+
+## 🖼️ 功能截图
+
+### 对话主界面
+
+桌面端首页：左栏为连接状态、会话历史与专家助手列表，主区展示「一主三从」系统能力卡片与任务输入区，输入框左下角支持附件上传。
+
+![桌面端对话主界面：系统能力卡片、任务输入区与专家助手列表](docs/images/ui-home-desktop.png)
+
+### 会话历史管理
+
+侧边栏记录历史会话及其当前状态（运行中 / 已完成 / 失败），点击可回看对应对话；无会话时展示空状态引导。
+
+| 历史会话列表 | 空状态 |
+| --- | --- |
+| ![侧边栏历史会话列表：含运行中、已完成与失败三种状态](docs/images/ui-sidebar-history.png) | ![侧边栏空状态：暂无会话记录](docs/images/ui-sidebar-empty.png) |
+
+### 使用说明面板
+
+顶栏「使用说明」按钮唤出侧滑面板，内置用途、核心功能、使用步骤与快捷键说明，降低首次使用成本。
+
+| 入口按钮（桌面端） | 说明面板（桌面端） |
+| --- | --- |
+| ![顶栏使用说明入口按钮](docs/images/ui-help-entry-desktop.png) | ![桌面端使用说明侧滑面板：用途、核心功能与使用步骤](docs/images/ui-help-panel-desktop.png) |
+
+### 移动端适配
+
+窄屏场景下的完整适配：首页卡片纵向堆叠，说明面板全屏呈现。
+
+| 移动端首页 | 移动端入口按钮 | 移动端说明面板 |
+| --- | --- | --- |
+| ![移动端对话主界面：能力卡片纵向堆叠](docs/images/ui-home-mobile.png) | ![移动端使用说明入口按钮](docs/images/ui-help-entry-mobile.png) | ![移动端使用说明面板](docs/images/ui-help-panel-mobile.png) |
+
+### 任务执行与交付
+
+任务执行过程实时回传：工具调用链、执行耗时、最终答案与产物文件下载均直接呈现在对话流中。
+
+![数据库查询任务：SQL 工具调用轨迹与 Markdown 产物文件下载](docs/images/deepsearch-database-report-result.jpg)
+
+![联网搜索任务：网络搜索工具调用与带引用来源的回答](docs/images/deepsearch-network-search-result.jpg)
 
 <a id="architecture"></a>
 
@@ -155,8 +197,7 @@ deepsearch-agent/
 ├── .env.example                    # 环境变量示例
 ├── Dockerfile                      # 后端两阶段构建镜像
 ├── pyproject.toml                  # Python 项目依赖与 ruff / pytest 配置
-├── requirements.txt                # 依赖清单
-└── uv.lock                         # uv 锁定文件
+└── uv.lock                         # uv 锁定文件（唯一依赖来源，安装统一走 uv sync）
 ```
 
 <a id="quick-start"></a>
@@ -239,6 +280,12 @@ docker compose -f docker/docker-compose.yaml up -d
 uv run uvicorn app.api.server:app --host 0.0.0.0 --port 8000 --reload
 ```
 
+> **单进程约束**：`InMemorySaver`、`active_tasks` 与 WebSocket 连接表都存活在进程内存中，
+> 启动参数必须保持 `--workers 1`（默认值），**禁止扩容多 worker 或多副本**——
+> 否则 WS 连接与后台任务会落在不同进程，事件永远推不到前端。横向扩容前需要先
+> 外部化 checkpointer 与任务状态（见 `docs/production-readiness-review.md` P2-2）。
+> 服务对外部署前必须配置 `APP_AUTH_TOKEN`（Bearer 鉴权）并收敛 `CORS_ALLOW_ORIGINS`。
+
 ### 7. 启动前端
 
 ```bash
@@ -247,7 +294,7 @@ pnpm install
 pnpm dev
 ```
 
-默认连接 `http://localhost:8000` 与 `ws://localhost:8000`，可在 `frontend/.env.local` 中通过 `VITE_API_BASE_URL`、`VITE_WS_BASE_URL` 覆盖。
+默认连接 `http://localhost:8000` 与 `ws://localhost:8000`，可在 `frontend/.env.local` 中通过 `VITE_API_BASE_URL`、`VITE_WS_BASE_URL` 覆盖；后端启用 `APP_AUTH_TOKEN` 后，同步配置 `VITE_API_TOKEN`。
 
 ## 🛡️ 安全边界
 
@@ -255,10 +302,13 @@ pnpm dev
 
 | 风险面 | 拦截位置 | 机制 |
 | --- | --- | --- |
-| SQL 写操作与注入 | `app/infra/sql_guard.py` | 语句白名单（仅 `SELECT` / `WITH`）、禁止关键字词边界扫描、多语句拦截、强制 `LIMIT` |
-| 表名 / 字段名注入 | `app/infra/sql_guard.py` | 标识符仅允许 `[A-Za-z_][A-Za-z0-9_]{0,63}` |
+| SQL 写操作与注入 | `app/infra/sql_guard.py` | 语句白名单（仅 `SELECT` / `WITH`）、禁止关键字词边界扫描（含 `SLEEP`/`BENCHMARK`）、多语句拦截、强制 `LIMIT` |
+| 注释绕过 LIMIT | `app/infra/sql_guard.py` | 校验与执行前剥离 `--` 与 `/* */` 注释，`SELECT * FROM t -- limit 5` 无法再骗过行数判定 |
+| 表名 / 字段名注入 | `app/infra/sql_guard.py` + `app/tools/db_tools.py` | 标识符仅允许 `[A-Za-z_][A-Za-z0-9_]{0,63}`，`get_table_data` 拼接前强制校验；应用侧使用只读账号 `agent_ro` |
 | 文件路径越界 | `app/utils/path_utils.py` | `resolve()` 后校验，仅放行会话目录与 `updated/`，其余抛 `PathSecurityError` |
-| 上传文件名穿越 | `app/api/server.py` | 剥离目录成分、落盘路径二次确认、拒绝含 `..` 的 `thread_id`、50 MB 单文件上限 |
+| 上传文件名穿越 | `app/api/server.py` | 剥离目录成分、落盘路径二次确认、50 MB 单文件上限 |
+| 会话目录穿越 | `app/api/server.py` + `app/agent/main_agent.py` | `thread_id` 在 `/api/task`、`/api/upload`、`/ws` 三处统一白名单 `^[A-Za-z0-9_-]{1,64}$`；`run_deep_agent` 创建目录前二次确认落在 output 根内 |
+| 接口未授权访问 | `app/api/server.py` | 可选 Bearer Token（`APP_AUTH_TOKEN`）+ 并发上限 + query 长度上限，`/health` 探针豁免 |
 
 设计上有两个细节值得说明：
 

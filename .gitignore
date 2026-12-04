@@ -9,8 +9,15 @@ app/updated
 docs/knowledge_base/.kb_index/
 # 评测运行报告属于产物，评测集本身（golden_set.yaml）才需要入库
 eval/report.json
+eval/qa_report.json
 # loguru 落盘的运行日志
 logs/
+# 本地调试产生的临时日志与残留截图（正式截图统一放 docs/images/）
+docker/*.log
+docker/*.png
+# 记忆目录运行时产物，仅保留目录约定文档 AGENTS.md
+app/memories/*
+!app/memories/AGENTS.md
 # 临时诊断脚本产物
 _tmp_*
 # 历史改写前的本地备份，不纳入版本控制
@@ -74,3 +81,6 @@ testem.log
 # System Files
 .DS_Store
 Thumbs.db
+
+# WorkBuddy 会话数据，不属于项目源码
+.workbuddy/
