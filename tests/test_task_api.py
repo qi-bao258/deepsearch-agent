@@ -155,7 +155,8 @@ class TestAuthMiddleware:
             headers={"Authorization": "Bearer secret-token"},
         )
         assert resp.status_code == 200
-        assert ("hello", resp.json()["thread_id"]) in executed
+        scope = server_module._scope("secret-token")
+        assert scope and ("hello", scope + resp.json()["thread_id"]) in executed
 
     def test_health_probe_exempt_from_auth(self, client, monkeypatch):
         """探针不参与鉴权，避免负载均衡误判实例死亡"""

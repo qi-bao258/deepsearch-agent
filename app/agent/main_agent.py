@@ -15,13 +15,17 @@ task_finished 必定出现（status: success / failed / cancelled / timeout）�
 import asyncio
 import os
 import shutil
+import time
 from functools import lru_cache
 from pathlib import Path
+from threading import Lock
 
 from deepagents import create_deep_agent
-from deepagents.backends import CompositeBackend, FilesystemBackend, StateBackend
+from deepagents.backends import StateBackend
+from langchain_core.callbacks import UsageMetadataCallbackHandler
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.errors import GraphRecursionError
+from openai import AuthenticationError
 
 from app.agent.llm import get_model
 from app.agent.prompts import main_agent_content
@@ -29,6 +33,7 @@ from app.agent.subagents.database_query_agent import database_query_agent
 from app.agent.subagents.knowledge_base_agent import knowledge_base_agent
 from app.agent.subagents.network_search_agent import network_search_agent
 from app.api.context import (
+    kb_allowed,
     reset_session_context,
     set_session_context,
     set_thread_context,
@@ -52,8 +57,36 @@ TASK_TIMEOUT_SECONDS = float(os.getenv("TASK_TIMEOUT_SECONDS", "600"))
 RECURSION_LIMIT = int(os.getenv("RECURSION_LIMIT", "60"))
 
 
-@lru_cache(maxsize=1)
-def get_main_agent():
+class CallMetrics(UsageMetadataCallbackHandler):
+    calls = 0
+
+    def on_chat_model_start(self, serialized, messages, **kwargs):
+        self.calls += len(messages)
+
+
+_memory = InMemorySaver()
+_init_lock = Lock()
+
+
+def _load_agent(tier, allow_kb):
+    # Avoid duplicate initialization on simultaneous cold requests.
+    with _init_lock:
+        return get_main_agent(tier, allow_kb)
+
+
+def choose_tier(query: str, attachments: bool) -> str:
+    if (
+        not attachments
+        and len(query) <= 160
+        and query.startswith(("润色：", "翻译：", "改写：", "用一句话概括"))
+        and not any(word in query for word in ("查询", "检索", "报告", "对比", "最新"))
+    ):
+        return "fast"
+    return "standard"
+
+
+@lru_cache(maxsize=4)
+def get_main_agent(tier: str = "standard", allow_kb: bool = False):
     """
     组装（并缓存）主智能体。
 
@@ -65,29 +98,24 @@ def get_main_agent():
     3. checkpointer 通过 thread_id 保存同一会话中的执行上下文
     4. SummarizationMiddleware 压缩超长上下文（deepagents 默认内置，
        按 model-aware 阈值自动触发，无需手动配置）
-    5. MemoryMiddleware 加载 /memories/AGENTS.md（跨会话长期记忆）
+    5. 共享规范只读加载，文件工具使用线程私有状态
     """
-    # 长期记忆：/memories/ 路由到磁盘上受约束的目录，其余路径仍走
-    # StateBackend（线程内虚拟文件系统）。FilesystemBackend 必须
-    # virtual_mode=True——文档明确这是 CompositeBackend 场景的安全用法，
-    # 智能体只能碰到 memories 目录，拿不到全盘读写。
-    memories_root = (project_root_path / "memories").resolve()
-    memories_root.mkdir(parents=True, exist_ok=True)
-    memory_backend = CompositeBackend(
-        default=StateBackend(),
-        routes={
-            "/memories/": FilesystemBackend(root_dir=memories_root, virtual_mode=True)
-        },
-    )
+    policy = os.getenv("AGENT_SHARED_POLICY", "")
 
+    experts = [database_query_agent, network_search_agent]
+    if allow_kb:
+        experts.append(knowledge_base_agent)
+    else:
+        policy += (
+            "\n本账号无知识库访问权限，不可调用知识库助手，遇到此类请求请说明权限限制。"
+        )
     return create_deep_agent(
-        model=get_model(),
-        system_prompt=main_agent_content["system_prompt"],
+        model=get_model(tier),
+        system_prompt=main_agent_content["system_prompt"] + "\n" + policy,
         tools=[generate_markdown, convert_md_to_pdf, read_file_content],
-        checkpointer=InMemorySaver(),
-        subagents=[database_query_agent, network_search_agent, knowledge_base_agent],
-        backend=memory_backend,
-        memory=["/memories/AGENTS.md"],
+        checkpointer=_memory,
+        subagents=experts,
+        backend=StateBackend(),
     )
 
 
@@ -101,17 +129,37 @@ async def _final_answer(agent, config: dict) -> str:
     try:
         snapshot = await agent.aget_state(config)
         messages = (snapshot.values or {}).get("messages") or []
-        for message in reversed(messages):
-            content = getattr(message, "content", "")
-            tool_calls = getattr(message, "tool_calls", None)
-            if content and not tool_calls:
-                return content if isinstance(content, str) else str(content)
-    except Exception as e:  # noqa: BLE001 —— 取不到最终 state 不应吞掉任务本身的成功
-        logger.warning(f"读取最终 state 失败，回退为空结果: {e}")
+        if not messages:
+            return ""
+        last = messages[-1]
+        if last.type != "ai" or last.tool_calls or last.invalid_tool_calls:
+            return ""
+        return last.text.strip()
+    except Exception:
+        logger.warning("无法读取最终状态")
     return ""
 
 
 async def run_deep_agent(task_query, session_id):
+    outer = set_session_context("")
+    token = set_thread_context(session_id)
+    started = time.monotonic()
+    usage = CallMetrics()
+    try:
+        monitor.report_task_started(session_id)
+        await _execute(task_query, session_id, usage)
+    except Exception as exc:
+        logger.error(f"session={session_id} setup_error={type(exc).__name__}")
+        monitor.report_task_finished(status="failed", message="任务初始化失败")
+    finally:
+        logger.info(
+            f"session={session_id} elapsed={time.monotonic() - started:.3f} "
+            f"calls={usage.calls} usage={usage.usage_metadata}"
+        )
+        reset_session_context(outer, token)
+
+
+async def _execute(task_query, session_id, usage):
     """
     异步流式执行主智能体
 
@@ -121,7 +169,6 @@ async def run_deep_agent(task_query, session_id):
     :param session_id: 当前任务 ID，同时用于 thread_id、输出目录和 WebSocket 定向推送
     """
     logger.info(f"开始执行会话 session_id={session_id}")
-    monitor.report_task_started(session_id)
 
     # 每个会话独立使用 output/session_{session_id}，避免不同用户的产物互相覆盖
     session_dir = project_root_path / "output" / f"session_{session_id}"
@@ -152,7 +199,9 @@ async def run_deep_agent(task_query, session_id):
         if files:
             for filename in files:
                 # copy2 会保留上传文件的修改时间、权限等元数据，便于后续排查文件来源
-                shutil.copy2(updated_dir_path / filename, session_dir / filename)
+                await asyncio.to_thread(
+                    shutil.copy2, updated_dir_path / filename, session_dir / filename
+                )
 
             # 把上传文件列表注入用户消息，提醒模型先调用 read_file_content 获取附件内容
             updated_info_prompt = (
@@ -173,6 +222,7 @@ async def run_deep_agent(task_query, session_id):
     config = {
         "configurable": {"thread_id": session_id},
         "recursion_limit": RECURSION_LIMIT,
+        "callbacks": [usage],
     }
 
     # 工作环境指令是运行时动态补充的，约束模型只在当前会话目录读写文件
@@ -190,13 +240,22 @@ async def run_deep_agent(task_query, session_id):
     """
 
     try:
-        agent = get_main_agent()
+        tier = choose_tier(task_query.strip(), bool(updated_info_prompt))
 
         # 任务级 wall-clock 预算：无论 LLM/DB/搜索哪一环悬挂，任务都会在预算内终结
         async with asyncio.timeout(TASK_TIMEOUT_SECONDS):
+            agent = await asyncio.to_thread(
+                _load_agent,
+                tier if os.getenv("LLM_FAST") else "standard",
+                kb_allowed.get(),
+            )
             # astream 会持续产出模型节点、工具节点和子智能体节点的状态片段
             async for chunk in agent.astream(
-                {"messages": [{"role": "user", "content": task_query + path_instruction}]},
+                {
+                    "messages": [
+                        {"role": "user", "content": task_query + path_instruction}
+                    ]
+                },
                 config=config,
             ):
                 # chunk 形如 {"model": {"messages": [...]}}，这里只关心子智能体调度事件
@@ -224,7 +283,10 @@ async def run_deep_agent(task_query, session_id):
         # 流正常结束：从最终 state 取答复，随后必定发终态事件
         final_text = await _final_answer(agent, config)
         if not final_text:
-            final_text = "任务已执行完成，但未返回文本内容。"
+            monitor.report_task_finished(
+                status="failed", message="未获得有效答复，请重试"
+            )
+            return
         monitor.report_task_result(final_text)
         monitor.report_task_finished(status="success", result=final_text)
 
@@ -238,6 +300,11 @@ async def run_deep_agent(task_query, session_id):
         monitor.report_task_finished(status="cancelled", message="任务已取消")
         raise
 
+    except AuthenticationError:
+        logger.error(f"session={session_id} provider_status=401")
+        message = "模型服务拒绝凭据（401），请检查 OPENAI_API_KEY 与服务地址。"
+        monitor.report_task_finished(status="failed", message=message)
+
     except GraphRecursionError:
         # 步数上限被触发放单独提示，用户能看懂并拆分任务，而不是一句内部异常
         message = (
@@ -250,9 +317,10 @@ async def run_deep_agent(task_query, session_id):
 
     except Exception as e:  # noqa: BLE001 —— 后台任务必须自己消化异常并给出终态
         # 异步执行异常也走 monitor，保证前端能收到明确错误事件与终态事件
-        logger.exception(f"session_id={session_id} 执行主智能体异常")
-        monitor._emit("error", f"执行主智能发生异常信息：{str(e)}")
-        monitor.report_task_finished(status="failed", message=str(e))
+        logger.error(f"session={session_id} error={type(e).__name__}")
+        message = "研搜失败，请检查模型或工具配置后重试"
+        monitor._emit("error", message)
+        monitor.report_task_finished(status="failed", message=message)
 
     finally:
         # 任务结束后恢复 ContextVar，避免后续请求复用到本次会话目录或 thread_id

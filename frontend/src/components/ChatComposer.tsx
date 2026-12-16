@@ -4,10 +4,11 @@ import {
   StopOutlined
 } from "@ant-design/icons";
 import { Button, Tooltip, Upload } from "antd";
-import type { UploadFile } from "antd";
+
 import type { UploadedItem } from "../types";
 
 interface ChatComposerProps {
+  connected: boolean;
   isCancelling: boolean;
   isRunning: boolean;
   isUploading: boolean;
@@ -19,19 +20,6 @@ interface ChatComposerProps {
   stagedItems: UploadedItem[];
   uploadedItems: UploadedItem[];
   onStagedItemsChange: (items: UploadedItem[]) => void;
-}
-
-function toUploadedItem(file: UploadFile): UploadedItem | null {
-  if (!file.originFileObj) {
-    return null;
-  }
-
-  return {
-    uid: file.uid,
-    name: file.name,
-    size: file.size || 0,
-    raw: file.originFileObj
-  };
 }
 
 function uniqueUploadedItems(items: UploadedItem[]): UploadedItem[] {
@@ -46,6 +34,7 @@ function uniqueUploadedItems(items: UploadedItem[]): UploadedItem[] {
 }
 
 export function ChatComposer({
+  connected,
   isCancelling,
   isRunning,
   isUploading,
@@ -59,15 +48,10 @@ export function ChatComposer({
   uploadedItems
 }: ChatComposerProps) {
   const hasStagedFiles = stagedItems.length > 0;
-  const canSubmit = query.trim().length > 0;
+  const canSubmit = connected && !isRunning && !isUploading && !hasStagedFiles && query.trim().length > 0;
 
-  function handleAttachmentChange(fileList: UploadFile[]) {
-    const nextItems = uniqueUploadedItems(
-      fileList
-        .map(toUploadedItem)
-        .filter((item): item is UploadedItem => Boolean(item))
-    );
-
+  function handleAttachmentChange(items: UploadedItem[]) {
+    const nextItems = uniqueUploadedItems(items);
     if (nextItems.length === 0) {
       return;
     }
@@ -99,7 +83,7 @@ export function ChatComposer({
               {item.name}
             </span>
           ))}
-          {isUploading ? <span className="attachment-uploading">附着中...</span> : null}
+          {isUploading ? <span className="attachment-uploading">正在上传…</span> : null}
         </div>
       ) : null}
 
@@ -109,24 +93,29 @@ export function ChatComposer({
           disabled={isRunning}
           onChange={(event) => onQueryChange(event.target.value)}
           onKeyDown={(event) => {
+            if (event.nativeEvent.isComposing || event.keyCode === 229) return;
             if (event.key === "Enter" && !event.shiftKey) {
               event.preventDefault();
-              onSubmit();
+              if (canSubmit && !event.repeat) onSubmit();
             }
           }}
-          placeholder="向 DeepSearch Agents 发送任务..."
+          placeholder="输入研究问题，或上传文件进行分析…"
           value={query}
         />
 
         <div className="composer-toolbar">
           <div className="composer-left-actions">
             <Upload
-              beforeUpload={() => false}
-              fileList={[]}
-              multiple
-              onChange={(info) => {
-                handleAttachmentChange(info.fileList.length > 0 ? info.fileList : [info.file]);
+              beforeUpload={(file, batch) => {
+                if (batch[0].uid === file.uid) {
+                  handleAttachmentChange(batch.map(raw => ({
+                    uid: raw.uid, name: raw.name, size: raw.size, raw
+                  })));
+                }
+                return Upload.LIST_IGNORE;
               }}
+              disabled={isRunning || isUploading}
+              multiple
               showUploadList={false}
             >
               <Tooltip title="选择附件">
@@ -141,6 +130,7 @@ export function ChatComposer({
             </Upload>
           </div>
 
+          <span className="keyhint">{!connected ? "等待连接" : isUploading ? "正在上传" : isRunning ? "正在研究…" : "Enter 发送 · Shift + Enter 换行"}</span>
           <Tooltip title={isRunning ? "取消当前任务" : "发送任务"}>
             <Button
               aria-label={isRunning ? "取消当前任务" : "发送任务"}

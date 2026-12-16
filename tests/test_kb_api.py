@@ -21,7 +21,6 @@ from fastapi.testclient import TestClient
 from app.api import server as server_module
 from app.knowledge import local_kb
 
-
 # ---------------------------------------------------------------------------
 # 测试替身
 # ---------------------------------------------------------------------------
@@ -133,7 +132,9 @@ class TestKbWriteGuard:
         c, _root = kb_client
         resp = c.post(
             "/api/kb/documents",
-            files={"files": ("a.txt", "这是一段用于测试的正常中文内容" * 2, "text/plain")},
+            files={
+                "files": ("a.txt", "这是一段用于测试的正常中文内容" * 2, "text/plain")
+            },
             data={"category": "未分类"},
         )
         assert resp.status_code == 200
@@ -311,7 +312,7 @@ class TestRebuildLock:
         monkeypatch.setattr(local_kb, "EmbeddingClient", FakeEmbeddingClient)
 
         # 知识库为空 → build_chunks 抛 ValueError → 重建失败
-        with pytest.raises(Exception):
+        with pytest.raises(ValueError):
             local_kb.rebuild_index(nonblocking=True)
         assert local_kb.rebuild_running() is False
 
@@ -434,3 +435,98 @@ class TestRebuildStateMachine:
         statuses = [r[0] for r in results]
         assert statuses.count("busy") == 1
         assert statuses.count("ok") == 1
+
+
+def test_cold_fallback_expiry_and_document_change(tmp_path, monkeypatch):
+    import requests
+
+    from app.tools import local_kb_tools
+
+    monkeypatch.setattr(local_kb, "KB_ROOT", tmp_path)
+    monkeypatch.setattr(local_kb, "INDEX_DIR", tmp_path / ".index")
+    monkeypatch.setattr(local_kb, "_fallback", None)
+    monkeypatch.setenv("KB_HYBRID", "1")
+    monkeypatch.setattr(local_kb.EmbeddingClient, "validate", lambda self: None)
+    for number, word in enumerate(["贷款", "电商", "药品"]):
+        _make_text_file(tmp_path, "示例", f"{number}.txt", (word + "行业研究。") * 30)
+    calls = []
+
+    def outage(self, batch):
+        calls.append(1)
+        raise requests.HTTPError("private response")
+
+    monkeypatch.setattr(local_kb.EmbeddingClient, "embed", outage)
+    for _ in range(2):
+        answer = local_kb_tools.ask_knowledge_base.invoke({"question": "贷款"})
+        assert "BM25" in answer and "0.txt" in answer
+    assert len(calls) == 1
+    assert not local_kb.index_exists()
+    assert "private response" not in local_kb.rebuild_status()["last_error"]
+    fingerprint, deadline, chunks = local_kb._fallback
+    local_kb._fallback = (fingerprint, 0, chunks)
+    assert local_kb.keyword_snapshot() is None
+    local_kb._fallback = (fingerprint, deadline, chunks)
+    _make_text_file(tmp_path, "示例", "extra.txt", "新文档" * 50)
+    assert local_kb.keyword_snapshot() is None
+
+
+def test_cross_platform_fingerprint(tmp_path, monkeypatch):
+    import hashlib
+
+    monkeypatch.setattr(local_kb, "KB_ROOT", tmp_path)
+    path = _make_text_file(tmp_path, "分类", "a.txt", "test")
+    suffix = f"|4|{int(path.stat().st_mtime)}"
+    for legacy, sep in [(False, "/"), (True, chr(92))]:
+        expected = hashlib.sha256(f"分类{sep}a.txt{suffix}".encode()).hexdigest()
+        assert local_kb._fingerprint(legacy_windows=legacy) == expected
+
+
+def test_pdf_page_citations(tmp_path, monkeypatch):
+    monkeypatch.setattr(local_kb, "KB_ROOT", tmp_path)
+    (tmp_path / "file.pdf").touch()
+    first = "First paragraph about sales and revenue."
+    second = "Second paragraph with a new policy decision."
+    monkeypatch.setattr(local_kb, "_read_pdf", lambda path: [(16, first), (18, second)])
+    chunk = local_kb.Chunk(
+        text=first + second, source="file.pdf", category="未分类", page=16
+    )
+    result = local_kb.cited_text(chunk)
+    assert "【PDF 第16页】" + first in result
+    assert "【PDF 第18页】" + second in result
+    chunk.text = "unknown"
+    assert "未核实" in local_kb.cited_text(chunk)
+
+
+def test_same_name_changed_size_requires_overwrite(kb_client):
+    client, root = kb_client
+    original = "原始资料内容。" * 4
+    _make_text_file(root, "测试", "a.txt", original)
+    response = client.post(
+        "/api/kb/documents",
+        files={"files": ("a.txt", "修改后的资料内容。" * 8, "text/plain")},
+        data={"category": "测试"},
+    )
+    assert response.json()["accepted"] == []
+    assert "同名" in response.json()["rejected"][0]["reason"]
+    assert (root / "测试" / "a.txt").read_text(encoding="utf8") == original
+
+
+def test_documents_flags_and_scope(kb_client, monkeypatch):
+    client, root = kb_client
+    monkeypatch.setattr(server_module, "VALID_TOKENS", set())
+    monkeypatch.setattr(server_module, "KB_UPLOAD_REQUIRE_AUTH", True)
+    for category in ["甲", "乙"]:
+        _make_text_file(root, category, "same.txt", "文档内容。" * 10)
+    chunk = local_kb.Chunk(text="测试", page=1, source="same.txt", category="甲")
+    monkeypatch.setattr(local_kb, "load_index", lambda: (object(), [chunk]))
+    data = client.get("/api/kb/documents").json()
+    assert data["write_enabled"] is False
+    assert data["max_file_bytes"] == server_module.KB_UPLOAD_MAX_SIZE
+    assert {d["category"]: d["indexed"] for d in data["documents"]} == {
+        "甲": True,
+        "乙": False,
+    }
+    monkeypatch.setattr(local_kb, "load_index", lambda: (None, [chunk]))
+    assert not any(
+        d["indexed"] for d in client.get("/api/kb/documents").json()["documents"]
+    )

@@ -35,3 +35,6 @@ frontend/.vite/
 .vscode/
 docs/images/
 *.md
+
+
+docs/screenshots/

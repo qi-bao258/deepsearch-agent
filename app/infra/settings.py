@@ -16,7 +16,6 @@ import os
 REQUIRED_KEYS: tuple[str, ...] = (
     "OPENAI_API_KEY",
     "OPENAI_BASE_URL",
-    "LLM_QWEN_MAX",
     "TAVILY_API_KEY",
 )
 
@@ -45,7 +44,9 @@ KB_UPLOAD_MAX_SIZE = int(os.getenv("KB_UPLOAD_MAX_SIZE", str(20 * 1024 * 1024)))
 # 写端点权限红线（默认 true）：APP_AUTH_TOKEN 未启用时，/api/kb 的上传与重建
 # 端点直接 503 拒绝服务，杜绝"无鉴权的公开写接口"。仅在本机明确需要
 # 免 token 调试时才设 KB_UPLOAD_REQUIRE_AUTH=0 放行。
-KB_UPLOAD_REQUIRE_AUTH = os.getenv("KB_UPLOAD_REQUIRE_AUTH", "1").strip().lower() not in {
+KB_UPLOAD_REQUIRE_AUTH = os.getenv(
+    "KB_UPLOAD_REQUIRE_AUTH", "1"
+).strip().lower() not in {
     "0",
     "false",
 }
@@ -61,6 +62,8 @@ def validate_settings() -> dict:
     }
     """
     required_missing = [key for key in REQUIRED_KEYS if not os.getenv(key)]
+    if not (os.getenv("LLM_MODEL") or os.getenv("LLM_QWEN_MAX")):
+        required_missing.append("LLM_MODEL")
     groups = {
         name: all(os.getenv(key) for key in keys)
         for name, keys in OPTIONAL_GROUPS.items()

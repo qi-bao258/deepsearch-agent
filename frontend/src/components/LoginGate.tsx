@@ -1,119 +1,51 @@
-import { LockOutlined } from "@ant-design/icons";
-import { Alert, App as AntApp, Button, Form, Input } from "antd";
-import { useState } from "react";
+import { CompassOutlined, LockOutlined, UserOutlined } from "@ant-design/icons";
+import { Alert, Button, Form, Input, Segmented } from "antd";
+import { useEffect, useState } from "react";
+import { accountApi } from "../lib/api";
 
 export type LoginGateReason = "initial" | "expired" | "logged_out";
 
-interface LoginGateProps {
-  /** 登录层可见性；应用主体保持挂载，仅被不透明层遮蔽 */
-  open: boolean;
-  /** 弹出原因：决定顶部提示文案（首次访问 / 登录失效 / 已退出） */
+export function LoginGate({ reason, onLogin }: {
   reason: LoginGateReason;
-  /** 校验并保存会话；失败时抛错，错误信息展示在表单上方 */
   onLogin: (token: string) => Promise<void>;
-}
-
-const REASON_NOTICES: Record<LoginGateReason, { type: "info" | "warning"; text: string }> = {
-  initial: {
-    type: "info",
-    text: "本系统仅限授权人员使用，请输入管理员分配的访问令牌登录。"
-  },
-  expired: {
-    type: "warning",
-    text: "登录状态已失效（令牌被更换或会话过期），请重新登录继续操作。"
-  },
-  logged_out: {
-    type: "info",
-    text: "您已安全退出，如需继续使用请重新登录。"
-  }
-};
-
-/**
- * 全屏登录门（访问控制入口）
- *
- * 设计要点：
- * - 不透明遮蔽：未登录状态下应用主体完全不可见、不可交互；
- * - 校验由父组件完成：本组件只收集令牌与展示错误；
- * - 登录成功后父组件关闭本层，原页面状态（草稿/历史/进行中任务）原样恢复。
- */
-export function LoginGate({ open, reason, onLogin }: LoginGateProps) {
-  const { message } = AntApp.useApp();
-  const [submitting, setSubmitting] = useState(false);
-  const [error, setError] = useState("");
-
-  if (!open) {
-    return null;
-  }
-
-  async function handleSubmit(token: string) {
-    if (!token.trim()) {
-      setError("请输入访问令牌");
-      return;
-    }
-    setSubmitting(true);
+}) {
+  const [methods,setMethods]=useState({password:true,token:false});
+  const [legacy,setLegacy]=useState(false);
+  const [busy,setBusy]=useState(false);
+  const [error,setError]=useState("");
+  useEffect(()=>{
+    accountApi<typeof methods>("/auth/methods").then(m=>{
+      setMethods(m);
+      setLegacy(!m.password && m.token);
+    }).catch(()=>setError("无法连接账号服务，请确认后端已启动后刷新。"));
+  },[]);
+  async function submit(data:{username:string;password:string;token:string}) {
+    setBusy(true);
     setError("");
     try {
-      await onLogin(token.trim());
-      message.success("登录成功");
-    } catch (err) {
-      if (err instanceof Error && err.name === "UnauthorizedError") {
-        setError("访问令牌无效，请核对后重试（可向管理员获取）");
-      } else {
-        setError(err instanceof Error ? err.message : "登录失败，请稍后重试");
-      }
-    } finally {
-      setSubmitting(false);
-    }
+      const token=legacy ? data.token.trim() : (await accountApi<{token:string}>("/auth/login","POST",data)).token;
+      await onLogin(token);
+    } catch(e) {
+      setError(legacy ? "无法登录，请检查访问令牌与服务状态" : e instanceof Error ? e.message : "登录失败，请重试");
+    } finally {setBusy(false);}
   }
-
-  const notice = REASON_NOTICES[reason];
-
-  return (
-    <div className="login-gate" role="dialog" aria-modal="true" aria-label="登录">
-      <div className="login-card">
-        <span className="panel-kicker">DEEPSEARCH</span>
-        <h1 className="login-title">深度研搜</h1>
-        <p className="login-subtitle">对话式多智能体研究台 · 请先登录</p>
-
-        <Alert
-          className="login-notice"
-          type={notice.type}
-          showIcon
-          message={notice.text}
-        />
-
-        {error ? (
-          <Alert className="login-notice" type="error" showIcon message={error} />
-        ) : null}
-
-        <Form onFinish={({ token }) => handleSubmit(token)}>
-          <Form.Item
-            name="token"
-            rules={[{ required: true, message: "请输入访问令牌" }]}
-          >
-            <Input.Password
-              className="login-token-input"
-              prefix={<LockOutlined aria-hidden />}
-              placeholder="访问令牌"
-              autoComplete="current-password"
-              autoFocus
-            />
-          </Form.Item>
-          <Button
-            className="login-submit"
-            type="primary"
-            htmlType="submit"
-            block
-            loading={submitting}
-          >
-            登录
-          </Button>
-        </Form>
-
-        <p className="login-hint">
-          访问令牌由系统管理员分配：管理员与助理账号权限不同，登录后自动识别。
-        </p>
-      </div>
-    </div>
-  );
+  return <main className="login-gate account-gate">
+    <section className="login-card" aria-label="登录">
+      <div className="login-brand"><CompassOutlined />深度研搜</div>
+      <h1 className="login-title">登录研究工作台</h1>
+      <p className="login-subtitle">{reason==="expired"?"会话已失效，请重新登录。":reason==="logged_out"?"已退出登录。":"继续你的研究，查看历史与收藏。"}</p>
+      {methods.password && methods.token && <Segmented block options={["账号密码","访问令牌"]} value={legacy?"访问令牌":"账号密码"} onChange={v=>{setLegacy(v==="访问令牌");setError("");}}/>}
+      <Form key={String(legacy)} layout="vertical" requiredMark={false} size="large" onFinish={submit}>
+        {!legacy && <Form.Item name="username" label="用户名" rules={[{required:true,whitespace:true,message:"请输入用户名"}]}>
+          <Input prefix={<UserOutlined/>} placeholder="请输入用户名" autoComplete="username" maxLength={32} autoFocus/>
+        </Form.Item>}
+        <Form.Item name={legacy?"token":"password"} label={legacy?"访问令牌":"密码"} rules={[{required:true,message:legacy?"请输入访问令牌":"请输入密码"}]}>
+          <Input.Password prefix={<LockOutlined/>} placeholder={legacy?"访问令牌":"请输入密码"} autoComplete="current-password" maxLength={legacy?512:128}/>
+        </Form.Item>
+        {error && <Alert showIcon type="error" message={error}/>}
+        <Button className="login-submit" block type="primary" htmlType="submit" loading={busy}>登录</Button>
+      </Form>
+      <p className="login-hint">需要开通账号或重置密码？请联系管理员。</p>
+    </section>
+  </main>;
 }

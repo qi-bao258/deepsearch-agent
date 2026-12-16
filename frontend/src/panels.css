@@ -1,0 +1,68 @@
+/* Each drawer has one scroll container. The queue is a sibling of the drop target. */
+:is(.kb-drawer,.help-drawer).ant-drawer-content { background:#131724; color:var(--text) }
+:is(.kb-drawer,.help-drawer) .ant-drawer-header { border-color:var(--line); padding:18px 20px }
+:is(.kb-drawer,.help-drawer) .ant-drawer-title .anticon { color:var(--cyan); margin-right:6px }
+:is(.kb-drawer,.help-drawer) .ant-drawer-body {
+  display:block; overflow:auto; overscroll-behavior:contain; scrollbar-gutter:stable;
+  padding:20px 20px max(24px,env(safe-area-inset-bottom));
+}
+.kb-panel,.help-panel {
+  display:grid; grid-template-columns:minmax(0,1fr); gap:16px; overflow-wrap:anywhere;
+  font-size:14px; line-height:1.65;
+}
+.kb-section,.help-panel section {
+  display:grid; grid-template-columns:minmax(0,1fr); gap:12px;
+  padding:18px; border:1px solid #30364b; border-radius:16px; background:#1a1f30;
+}
+.kb-section h3,.help-panel h3 { font-size:16px; color:#f2f4fc; margin:0; font-weight:600 }
+.kb-panel .kb-uploader .ant-upload-drag { height:auto; border-color:#60649c; background:#161a2c; border-radius:12px }
+.kb-panel .kb-uploader .ant-upload-btn { padding:16px 12px; height:auto }
+.kb-uploader strong,.kb-uploader small { display:block; line-height:1.7 }
+.kb-uploader .kb-cloud { font-size:30px; color:var(--cyan); margin-bottom:6px }
+.kb-panel small,.kb-meta,.kb-doc-meta { font-size:13px; color:#adb7d2 }
+.kb-row,.kb-doc-meta { display:flex; align-items:center; flex-wrap:wrap; gap:8px }
+.kb-row { justify-content:space-between }
+.kb-row .ant-checkbox-wrapper { min-width:0; flex:1 1 180px; line-height:1.6 }
+.kb-upload-options { display:grid; gap:8px; grid-template-columns:minmax(0,1fr) }
+.kb-upload-options label { color:#ccd3e8 }
+.kb-upload-options small[role=alert] { color:#ffadba }
+.kb-upload-options .ant-select,.kb-panel .ant-input-affix-wrapper { width:100%; min-width:0 }
+.kb-panel .ant-alert { white-space:pre-wrap; align-items:flex-start; border-radius:10px }
+.kb-panel .ant-alert-content,.kb-panel .ant-alert-message { min-width:0; overflow-wrap:anywhere }
+.kb-panel .ant-alert-icon { margin-top:4px }
+.kb-panel ul { display:grid; grid-template-columns:minmax(0,1fr); gap:8px; padding:0; margin:0; list-style:none }
+.kb-queue { display:grid; grid-template-columns:minmax(0,1fr); gap:6px; font-size:13px }
+.kb-queue li,.kb-doc-list li { background:#121725; border-radius:10px; padding:10px 12px }
+.kb-queue li { display:grid; grid-template-columns:minmax(0,1fr) auto auto; align-items:center; gap:10px }
+.kb-file-title { display:grid; grid-template-columns:18px minmax(0,1fr); gap:6px; align-items:baseline; font-size:14px }
+.kb-file-title .anticon { color:var(--cyan) }
+.kb-doc-meta { margin-top:8px; font-size:12px }
+.kb-doc-meta .ant-tag { white-space:normal; max-width:100%; overflow-wrap:anywhere; margin:0 }
+.kb-doc-meta .ant-tag:last-child { margin-left:auto }
+.help-panel p,.help-panel li { margin:0; color:#bac4dc; line-height:1.8 }
+.help-steps { list-style:none; display:grid; gap:12px; margin:0; padding:0; counter-reset:step }
+.help-steps li { display:grid; grid-template-columns:26px minmax(0,1fr); gap:10px }
+.help-steps li::before { counter-increment:step; content:counter(step); text-align:center; line-height:26px; border-radius:9px; background:#313657; color:#c7caff; height:26px }
+.help-panel .ant-btn { justify-self:start; max-width:100% }
+.help-example {
+  display:grid; grid-template-columns:64px minmax(0,1fr) 16px; align-items:center; gap:10px;
+  color:#c2cce4; text-align:left; font:inherit; font-size:13px; line-height:1.65;
+  border:1px solid #343a50; border-radius:10px; padding:12px; background:#151929; cursor:pointer;
+}
+.help-example strong,.help-example .anticon { color:var(--cyan) }
+.help-example:enabled:hover,.help-example:focus-visible { border-color:var(--accent); background:#232843 }
+.help-example:disabled { cursor:not-allowed; opacity:.65 }
+.help-panel details { border-top:1px solid #32384b; padding-top:10px }
+.help-panel summary { cursor:pointer; color:#e4e8fb; line-height:1.8 }
+.help-panel details p { padding-top:8px }
+@media (max-width:560px) {
+  :is(.kb-drawer,.help-drawer) .ant-drawer-body { padding:12px 12px max(18px,env(safe-area-inset-bottom)); scrollbar-gutter:auto }
+  .kb-section,.help-panel section { padding:14px; gap:10px }
+  .kb-row .ant-checkbox-wrapper { flex-basis:100% }
+  .kb-upload-options .ant-btn { width:100%; min-height:36px }
+  .kb-queue li { padding:8px; gap:6px; grid-template-columns:minmax(0,1fr) auto }
+  .kb-queue li small { grid-row:2 }
+  .kb-queue li .ant-btn { grid-area:1 / 2 / 3 / 3; width:32px; height:32px }
+  .help-example { grid-template-columns:minmax(0,1fr) 16px; gap:4px }
+  .help-example .anticon { grid-area:1 / 2 / 3 / 3 }
+}

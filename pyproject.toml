@@ -52,6 +52,7 @@ dev = [
 # asyncio_mode = "auto" 让异步用例无需逐个标注 @pytest.mark.asyncio，
 # 否则新增异步测试很容易因漏标而"静默通过"（pytest 会跳过未标记的协程）。
 asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
 
 [tool.coverage.run]

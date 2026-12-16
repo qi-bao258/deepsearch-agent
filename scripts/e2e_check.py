@@ -29,9 +29,7 @@ import uuid
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="DeepSearch Agent 端到端验证")
-    parser.add_argument(
-        "--base", default="http://localhost:8000", help="后端地址"
-    )
+    parser.add_argument("--base", default="http://localhost:8000", help="后端地址")
     parser.add_argument("--token", default="", help="APP_AUTH_TOKEN，未启用鉴权留空")
     parser.add_argument(
         "--query",
@@ -45,33 +43,40 @@ def parse_args() -> argparse.Namespace:
 
 
 async def main() -> int:
+    import base64
+    import os
+
     import httpx
     import websockets  # uvicorn[standard] 附带
 
     args = parse_args()
+    args.token = args.token or os.getenv("APP_AUTH_TOKEN", "")
     thread_id = uuid.uuid4().hex[:12]
 
     headers = {"Authorization": f"Bearer {args.token}"} if args.token else {}
     base = args.base.rstrip("/")
 
-    async with httpx.AsyncClient(timeout=30, headers=headers) as client:
-        print(f"[1/3] 提交任务 thread_id={thread_id}")
-        response = await client.post(
-            f"{base}/api/task",
-            json={"query": args.query, "thread_id": thread_id},
-        )
-        if response.status_code != 200:
-            print(f"提交失败 HTTP {response.status_code}: {response.text}")
-            return 1
-        print(f"      响应：{json.dumps(response.json(), ensure_ascii=False)}")
-
     ws_url = f"{base.replace('http', 'ws', 1)}/ws/{thread_id}"
+    protocols = ["deepsearch"]
     if args.token:
-        ws_url += f"?token={args.token}"
-
+        encoded = base64.urlsafe_b64encode(args.token.encode()).decode().rstrip("=")
+        protocols.insert(0, "auth." + encoded)
     started = time.monotonic()
-    print(f"[2/3] 订阅事件流 {ws_url}")
-    async with websockets.connect(ws_url, open_timeout=10) as ws:
+    async with websockets.connect(
+        ws_url, subprotocols=protocols, open_timeout=10
+    ) as ws:
+        async with httpx.AsyncClient(timeout=30, headers=headers) as client:
+            print(f"[1/3] 提交任务 thread_id={thread_id}")
+            response = await client.post(
+                f"{base}/api/task",
+                json={"query": args.query, "thread_id": thread_id},
+            )
+            if response.status_code != 200:
+                print(f"提交失败 HTTP {response.status_code}: {response.text}")
+                return 1
+            print(f"      响应：{json.dumps(response.json(), ensure_ascii=False)}")
+
+        print("[2/3] 等待终态")
         while True:
             remaining = args.timeout - (time.monotonic() - started)
             if remaining <= 0:
@@ -88,9 +93,14 @@ async def main() -> int:
             elapsed = time.monotonic() - started
             print(f"      [{elapsed:6.1f}s] {name}: {message[:120]}")
 
-            if name in ("task_finished", "task_result"):
+            if name == "task_finished":
                 data = event.get("data") or {}
-                result_text = data.get("result") or message
+                result_text = data.get("result")
+                if data.get("status") != "success" or not result_text:
+                    print(f"[3/3] FAIL {data.get('status')}")
+                    if "401" in str(data.get("message")):
+                        print("模型认证失败，请检查后端凭据与服务地址")
+                    return 1
                 print(f"[3/3] 收到终态事件 {name} -> PASS")
                 print(f"      结果预览：{str(result_text)[:300]}")
                 print(f"      总耗时 {elapsed:.1f}s（记入性能基线）")

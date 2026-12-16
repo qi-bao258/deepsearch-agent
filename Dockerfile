@@ -16,7 +16,7 @@ FROM python:3.12-slim AS builder
 # uv 从官方镜像取，避免构建期再联网装 uv 本身
 COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /bin/
 
-ENV UV_COMPILE_BYTECODE=0 \
+ENV UV_CONCURRENT_DOWNLOADS=4 UV_HTTP_TIMEOUT=30 UV_HTTP_RETRIES=2 UV_COMPILE_BYTECODE=0 \
     UV_LINK_MODE=copy \
     UV_PYTHON_DOWNLOADS=never
 
@@ -65,7 +65,7 @@ COPY --chown=appuser:appuser docs/knowledge_base ./docs/knowledge_base
 # app/infra/log.py 也会创建 logs 目录。若 appuser 对这三个路径没有写权限，
 # 容器会在导入阶段直接 CrashLoop，日志里看不到应用自身的报错。
 RUN mkdir -p /app/app/output /app/app/updated /app/logs \
-    && chown -R appuser:appuser /app
+    && chown appuser:appuser /app/app/output /app/app/updated /app/logs
 
 USER appuser
 

@@ -1,116 +1,63 @@
-import {
-  CloudServerOutlined,
-  DatabaseOutlined,
-  FileSearchOutlined,
-  FileTextOutlined,
-  PaperClipOutlined
-} from "@ant-design/icons";
-import { Drawer } from "antd";
+import { ArrowRightOutlined, BookOutlined, QuestionCircleOutlined } from "@ant-design/icons";
+import { Button, Drawer } from "antd";
 
 interface HelpPanelProps {
   open: boolean;
   onClose: () => void;
+  canManage: boolean;
+  onManage: () => void;
+  canInsert: boolean;
+  onInsert: (text: string) => void;
 }
 
-const CAPABILITIES = [
-  {
-    icon: <CloudServerOutlined aria-hidden />,
-    title: "网络搜索",
-    desc: "接入 Tavily 抓取最新新闻、政策与行业资料，返回带来源链接的原始证据。"
-  },
-  {
-    icon: <DatabaseOutlined aria-hidden />,
-    title: "结构化查询",
-    desc: "自动发现业务表与字段，执行 SQL 完成库存、销售、区域维度的聚合分析。"
-  },
-  {
-    icon: <FileSearchOutlined aria-hidden />,
-    title: "知识库问答",
-    desc: "向量 + 关键词混合检索私有文档，返回带出处与页码的原文片段，结论可核对。"
-  },
-  {
-    icon: <PaperClipOutlined aria-hidden />,
-    title: "附件读取",
-    desc: "解析 PDF、Word、Excel、Markdown 与纯文本，把你的材料纳入研究上下文。"
-  },
-  {
-    icon: <FileTextOutlined aria-hidden />,
-    title: "成果交付",
-    desc: "多来源信息汇总为 Markdown 研报，并支持一键转换为 PDF 交付。"
-  }
+const examples = [
+  ["数据分析", "按销售数量列出前五种药品，注明统计时间和计算口径。"],
+  ["网络搜索", "查找 Python 3.12 正式版的发布日期，附上官网链接。"],
+  ["知识库", "从知识库提炼 2025 年第四季度货币政策要点，列出来源文件和 PDF 页码。"]
 ];
 
-const STEPS = [
-  "在底部输入框描述任务；如需参考本地资料，先点回形针上传附件。",
-  "发送后执行轨迹实时回显在对话中——调用了哪个助手、查了什么、拿到了什么。",
-  "任务完成后阅读结论与产物文件（消息下方出现），可继续追问深入细节。"
+const questions = [
+  ["怎样换行或停止任务？", "Enter 发送，Shift + Enter 换行。运行时点击输入框右下角的停止按钮，等待取消完成。"],
+  ["如何修改密码或开通账号？", "使用用户名登录后，在侧栏底部打开「账号设置」或「用户管理」，选择「修改密码」。管理员可以新增用户、重置密码或停用账号。修改密码后需重新登录。"],
+  ["怎样继续追问？", "在当前会话直接提问。切换会话时，从侧栏搜索历史问题，点击星标可置顶。手机上点击左上角菜单打开侧栏。"],
+  ["能保存哪些内容？", "回答下方可复制正文或导出 Markdown。需要 PDF 时，在问题中明确要求生成 PDF，完成后从「输出文件」下载。历史中保留最近问题和回答预览，重要报告请及时下载。"],
+  ["为什么找不到之前的上下文？", "服务重启后，历史预览仍可能保留，但模型的会话记忆会重置。请补充必要背景，再继续提问。"],
+  ["无法发送怎么办？", "先查看右上角的连接状态。连接中断会自动重试。若长时间未连接，请检查后端服务和网络。上传附件时需等上传结束后再发送。"]
 ];
 
-const OPERATIONS = [
-  { key: "发送 / 换行", value: "Enter 发送任务，Shift + Enter 换行。" },
-  { key: "取消任务", value: "研搜中点击右下角停止按钮发送取消请求，等待当前调用结束后收敛。" },
-  { key: "新建会话", value: "桌面端用侧栏「新建研搜」，窄屏用顶栏「新建会话」。" },
-  { key: "历史会话", value: "侧栏历史列表点击任意记录可切回该会话继续追问。" },
-  { key: "连接状态", value: "侧栏顶部显示 WebSocket 连接情况，断开后自动重连。" }
-];
-
-export function HelpPanel({ open, onClose }: HelpPanelProps) {
+export function HelpPanel({ open, onClose, canManage, onManage, canInsert, onInsert }: HelpPanelProps) {
   return (
-    <Drawer
-      className="help-drawer"
-      onClose={onClose}
-      open={open}
-      placement="right"
-      title="使用说明 · 深度研搜"
-      width={520}
-    >
+    <Drawer className="help-drawer" title={<><QuestionCircleOutlined /> 使用说明</>}
+      onClose={onClose} open={open} width="min(100vw, 540px)" destroyOnHidden>
       <div className="help-panel">
-        <section className="help-section">
-          <span className="help-kicker">用途</span>
-          <p>
-            深度研搜是一个对话式多智能体研究台：主智能体负责拆解你的问题，
-            自动调度专业助手获取信息，并把结果汇总为带出处的研究结论。
-            你只需要用自然语言提出任务，执行过程与产出文件都会实时回显在对话中。
-          </p>
-        </section>
-
-        <section className="help-section">
-          <span className="help-kicker">核心功能</span>
-          <ul className="help-capability-list">
-            {CAPABILITIES.map((item) => (
-              <li key={item.title}>
-                <span className="help-capability-icon">{item.icon}</span>
-                <span className="help-capability-body">
-                  <strong>{item.title}</strong>
-                  <span>{item.desc}</span>
-                </span>
-              </li>
-            ))}
-          </ul>
-        </section>
-
-        <section className="help-section">
-          <span className="help-kicker">使用步骤</span>
-          <ol className="help-step-list">
-            {STEPS.map((step, index) => (
-              <li key={index}>
-                <span className="help-step-index">{index + 1}</span>
-                <span>{step}</span>
-              </li>
-            ))}
+        <section>
+          <h3>开始一次研究</h3>
+          <ol className="help-steps">
+            <li>写明研究对象、时间范围和需要的结果。可用回形针添加当前会话的附件。</li>
+            <li>点击发送，在「深度研搜过程」查看助手调度和工具调用。</li>
+            <li>核对数据口径和原始来源，再追问或保存回答。</li>
           </ol>
         </section>
-
-        <section className="help-section">
-          <span className="help-kicker">基本操作</span>
-          <dl className="help-operation-list">
-            {OPERATIONS.map((item) => (
-              <div className="help-operation-item" key={item.key}>
-                <dt>{item.key}</dt>
-                <dd>{item.value}</dd>
-              </div>
-            ))}
-          </dl>
+        <section>
+          <h3>试用示例</h3>
+          <p>{canInsert ? "选择示例填入输入框，编辑后再发送。" : "先完成当前任务或清空草稿，再填入示例。"}</p>
+          {examples.slice(0, canManage ? 3 : 2).map(([label, text]) =>
+            <button className="help-example" type="button" disabled={!canInsert} key={label} onClick={() => onInsert(text)}>
+              <strong>{label}</strong><span>{text}</span><ArrowRightOutlined />
+            </button>
+          )}
+        </section>
+        {canManage && <section>
+          <h3>附件与知识库有什么区别？</h3>
+          <p>只在这次会话使用的资料，请从输入框上传。要在不同研究中重复使用，请在知识库选择文档和分类，点击入库，再重建索引。</p>
+          <p>上传成功后查看「已入库文档」。若显示「待重建」，请等索引完成后再提问。扫描件需先识别文字。只读模式下请联系管理员开启写入权限。</p>
+          <Button icon={<BookOutlined />} onClick={onManage}>打开知识库管理</Button>
+        </section>}
+        <section>
+          <h3>常见问题</h3>
+          {questions.map(([question, answer]) =>
+            <details key={question}><summary>{question}</summary><p>{answer}</p></details>
+          )}
         </section>
       </div>
     </Drawer>

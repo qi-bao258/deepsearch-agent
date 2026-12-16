@@ -722,134 +722,20 @@ textarea {
 
 .new-chat-button {
   min-height: 44px;
-  border-color: rgba(32, 214, 255, 0.38) !important;
-  background: rgba(32, 214, 255, 0.12) !important;
-  color: var(--cyan) !important;
+  border-color: rgba(32, 214, 255, 0.38);
+  background: rgba(32, 214, 255, 0.12);
+  color: var(--cyan);
 }
 
 /* 侧栏知识库管理入口：与「新建研搜」同列，样式降一档强调 */
 .kb-entry-button {
   min-height: 40px;
   margin-top: 8px;
-  border-color: rgba(124, 140, 255, 0.32) !important;
-  background: rgba(124, 140, 255, 0.08) !important;
-  color: var(--violet) !important;
+  border-color: rgba(124, 140, 255, 0.32);
+  background: rgba(124, 140, 255, 0.08);
+  color: var(--violet);
 }
 
-/* ---------------------------------------------------------------------------
-   知识库管理抽屉（KnowledgeManager）
-   --------------------------------------------------------------------------- */
-.kb-drawer .ant-drawer-body {
-  display: flex;
-  flex-direction: column;
-  gap: 16px;
-}
-
-.kb-hint {
-  margin: 0;
-  font-size: 13px;
-}
-
-.kb-section {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  padding: 14px;
-  border: 1px solid rgba(255, 255, 255, 0.08);
-  border-radius: 10px;
-  background: rgba(255, 255, 255, 0.03);
-}
-
-.kb-section-title {
-  font-size: 13px;
-  font-weight: 600;
-  letter-spacing: 0.04em;
-  color: var(--text);
-}
-
-.kb-uploader .ant-upload-drag {
-  border-color: rgba(113, 247, 255, 0.22);
-  background: rgba(10, 15, 24, 0.6);
-}
-
-.kb-uploader .ant-upload-text {
-  color: var(--text);
-}
-
-.kb-uploader .ant-upload-hint {
-  color: var(--muted);
-}
-
-.kb-upload-options {
-  margin-top: 4px;
-}
-
-.kb-category-input {
-  width: 100%;
-}
-
-.kb-result-alert {
-  margin: 0;
-}
-
-.kb-rebuild-actions {
-  justify-content: space-between;
-}
-
-.kb-rebuild-meta {
-  font-size: 12px;
-  color: var(--muted);
-}
-
-.kb-progress {
-  margin: 0;
-}
-
-.kb-doc-list {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  max-height: 260px;
-  margin: 0;
-  overflow-y: auto;
-  padding: 0;
-  list-style: none;
-}
-
-.kb-doc-item {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  padding: 8px 10px;
-  border: 1px solid rgba(255, 255, 255, 0.06);
-  border-radius: 8px;
-  background: rgba(10, 15, 24, 0.5);
-}
-
-.kb-doc-name {
-  overflow: hidden;
-  max-width: 45%;
-  font-size: 13px;
-  color: var(--text);
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.kb-doc-meta {
-  display: inline-flex;
-  gap: 8px;
-  align-items: center;
-  font-size: 12px;
-  color: var(--muted);
-  white-space: nowrap;
-}
-
-@media (max-width: 980px) {
-  .kb-drawer .ant-drawer-content-wrapper {
-    width: 100vw !important;
-  }
-}
 
 .sidebar-section {
   border: 1px solid rgba(255, 255, 255, 0.08);
@@ -1096,157 +982,17 @@ textarea {
   display: inline-flex;
   align-items: center;
   min-height: 40px;
-  border-color: rgba(32, 214, 255, 0.28) !important;
-  background: rgba(32, 214, 255, 0.08) !important;
-  color: var(--cyan) !important;
+  border-color: rgba(32, 214, 255, 0.28);
+  background: rgba(32, 214, 255, 0.08);
+  color: var(--cyan);
 }
 
 .topbar-help-button:hover {
-  border-color: rgba(32, 214, 255, 0.5) !important;
-  background: rgba(32, 214, 255, 0.14) !important;
+  border-color: rgba(32, 214, 255, 0.5);
+  background: rgba(32, 214, 255, 0.14);
 }
 
-/* --------------------------------------------------------------------------
-   使用说明面板（Drawer）
-   -------------------------------------------------------------------------- */
 
-.help-panel {
-  display: grid;
-  gap: 22px;
-}
-
-.help-section {
-  display: grid;
-  gap: 10px;
-}
-
-.help-kicker {
-  color: var(--cyan);
-  font-family: "JetBrains Mono", "SFMono-Regular", Consolas, monospace;
-  font-size: 12px;
-  font-weight: 700;
-  letter-spacing: 0.08em;
-}
-
-.help-section p {
-  margin: 0;
-  color: var(--text);
-  font-size: 13.5px;
-  line-height: 1.75;
-}
-
-.help-capability-list {
-  display: grid;
-  gap: 8px;
-  margin: 0;
-  padding: 0;
-  list-style: none;
-}
-
-.help-capability-list li {
-  display: grid;
-  grid-template-columns: 34px 1fr;
-  gap: 10px;
-  align-items: start;
-  border: 1px solid rgba(255, 255, 255, 0.08);
-  border-radius: 8px;
-  background: rgba(255, 255, 255, 0.035);
-  padding: 9px 11px;
-}
-
-.help-capability-icon {
-  display: grid;
-  place-items: center;
-  width: 34px;
-  height: 34px;
-  color: var(--cyan);
-  border: 1px solid rgba(32, 214, 255, 0.24);
-  border-radius: 8px;
-  background: rgba(32, 214, 255, 0.08);
-  flex-shrink: 0;
-}
-
-.help-capability-body {
-  display: grid;
-  gap: 2px;
-}
-
-.help-capability-body strong {
-  color: var(--text);
-  font-size: 13px;
-}
-
-.help-capability-body span {
-  color: var(--muted);
-  font-size: 12.5px;
-  line-height: 1.6;
-}
-
-.help-step-list {
-  display: grid;
-  gap: 9px;
-  margin: 0;
-  padding: 0;
-  list-style: none;
-  counter-reset: help-step;
-}
-
-.help-step-list li {
-  display: grid;
-  grid-template-columns: 24px 1fr;
-  gap: 10px;
-  align-items: start;
-  color: var(--text);
-  font-size: 13px;
-  line-height: 1.7;
-}
-
-.help-step-index {
-  display: grid;
-  place-items: center;
-  width: 24px;
-  height: 24px;
-  color: var(--cyan);
-  border: 1px solid rgba(32, 214, 255, 0.3);
-  border-radius: 50%;
-  background: rgba(32, 214, 255, 0.08);
-  font-family: "JetBrains Mono", "SFMono-Regular", Consolas, monospace;
-  font-size: 12px;
-}
-
-.help-operation-list {
-  display: grid;
-  gap: 7px;
-  margin: 0;
-}
-
-.help-operation-item {
-  display: grid;
-  grid-template-columns: 84px 1fr;
-  gap: 10px;
-  align-items: start;
-}
-
-.help-operation-item dt {
-  color: var(--cyan);
-  font-size: 12.5px;
-  font-weight: 600;
-  white-space: nowrap;
-}
-
-.help-operation-item dd {
-  margin: 0;
-  color: var(--muted);
-  font-size: 12.5px;
-  line-height: 1.65;
-}
-
-/* 移动端：说明面板占满屏宽，便于阅读 */
-@media (max-width: 560px) {
-  .help-drawer .ant-drawer-content-wrapper {
-    width: 100vw !important;
-  }
-}
 
 .chat-topbar h2 {
   margin: 4px 0 0;
@@ -2038,15 +1784,15 @@ textarea {
 }
 
 .composer-icon-button {
-  border-color: rgba(255, 255, 255, 0.1) !important;
-  background: rgba(255, 255, 255, 0.04) !important;
-  color: var(--muted) !important;
+  border-color: rgba(255, 255, 255, 0.1);
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--muted);
 }
 
 .send-button {
-  width: 40px !important;
-  min-width: 40px !important;
-  height: 40px !important;
+  width: 40px;
+  min-width: 40px;
+  height: 40px;
 }
 
 .send-button--cancel {
@@ -2272,7 +2018,9 @@ textarea {
 .logout-button {
   margin-top: 12px;
   min-height: 38px;
-  border-color: rgba(255, 92, 122, 0.28) !important;
-  background: rgba(255, 92, 122, 0.06) !important;
-  color: var(--red) !important;
+  border-color: rgba(255, 92, 122, 0.28);
+  background: rgba(255, 92, 122, 0.06);
+  color: var(--red);
 }
+
+.answer-actions { display:flex; flex-wrap:wrap; gap:8px; margin-top:18px }

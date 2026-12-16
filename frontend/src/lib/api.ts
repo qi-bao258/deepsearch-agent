@@ -1,3 +1,4 @@
+import { message } from "antd";
 import { API_BASE_URL } from "./config";
 import { getStoredToken, notifySessionExpired } from "./auth";
 import type {
@@ -45,14 +46,14 @@ async function requestJson<T>(input: RequestInfo | URL, init?: RequestInit, opti
     : await response.text();
 
   if (!response.ok) {
-    const message =
+    const message = Array.isArray(payload?.detail) ? "请检查输入格式与长度" :
       typeof payload === "object" && payload
         ? String((payload as Record<string, unknown>).detail ?? (payload as Record<string, unknown>).message ?? `HTTP ${response.status}`)
         : `HTTP ${response.status}`;
 
     // 凭据被管理员更换或已失效：立即广播，弹出登录层并保留当前页面状态
     if (response.status === 401) {
-      notifySessionExpired();
+      if (token === getStoredToken() && options?.tokenOverride === undefined) notifySessionExpired();
       throw new UnauthorizedError(message);
     }
 
@@ -161,4 +162,35 @@ export async function triggerKbRebuild(): Promise<KbRebuildResponse> {
 
 export async function getKbRebuildStatus(): Promise<KbRebuildStatus> {
   return requestJson<KbRebuildStatus>(apiUrl("/api/kb/rebuild/status"));
+}
+
+export function saveBlob(blob: Blob, name: string) {
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = name;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 30000);
+}
+
+export async function downloadFile(path: string, name: string) {
+  try {
+    const token = getStoredToken();
+    const res = await fetch(getDownloadUrl(path), {
+      headers: token ? { Authorization: "Bearer " + token } : {}
+    });
+    if (res.status === 401) notifySessionExpired();
+    if (!res.ok || !res.headers.has("Content-Disposition"))
+      throw new Error();
+    saveBlob(await res.blob(), name);
+  } catch {
+    message.error("下载失败，请确认文件仍存在且账号有权访问");
+  }
+}
+
+export function accountApi<T=unknown>(path:string, method="GET", body?:unknown, tokenOverride?:string) {
+  return requestJson<T>(apiUrl("/api"+path),{
+    method,
+    headers:body ? {"Content-Type":"application/json"} : undefined,
+    body:body ? JSON.stringify(body) : undefined
+  },{tokenOverride});
 }

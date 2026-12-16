@@ -6,7 +6,7 @@ import {
   ReloadOutlined
 } from "@ant-design/icons";
 import { Button, Empty, Tooltip } from "antd";
-import { getDownloadUrl } from "../lib/api";
+import { downloadFile } from "../lib/api";
 import type { OutputFile } from "../types";
 
 function formatBytes(value: number): string {
@@ -91,7 +91,7 @@ export function FileDock({ files, onRefresh, sessionPath }: FileDockProps) {
                 <Button
                   aria-label={`下载 ${file.name}`}
                   className="icon-button"
-                  href={getDownloadUrl(file.path)}
+                  onClick={() => void downloadFile(file.path, file.name)}
                   icon={<DownloadOutlined />}
                   shape="circle"
                 />

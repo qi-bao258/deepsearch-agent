@@ -94,7 +94,9 @@ def internet_search(
             return f"网络搜索不可用：{e}"
         except (InvalidAPIKeyError, ForbiddenError, UsageLimitExceededError) as e:
             # 鉴权/配额类错误重试没有意义，返回可读说明让模型停止尝试
-            return f"网络搜索被服务端拒绝（{type(e).__name__}）：{e}。请换用其他信息来源。"
+            return (
+                f"网络搜索被服务端拒绝（{type(e).__name__}）：{e}。请换用其他信息来源。"
+            )
         except BadRequestError as e:
             # 参数错误重试同样无意义，提示模型修正查询词
             return f"网络搜索请求参数不合法：{e}。请调整搜索关键词后重试。"

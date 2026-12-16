@@ -17,7 +17,7 @@ services:
     container_name: deepsearch-mysql
     restart: unless-stopped
     environment:
-      MYSQL_ROOT_PASSWORD: ${MYSQL_PASSWORD:-root}
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-${MYSQL_PASSWORD:-root}}
       MYSQL_ROOT_HOST: "%"
       MYSQL_DATABASE: ${MYSQL_DATABASE:-deepsearch_db}
       TZ: Asia/Shanghai
@@ -29,7 +29,7 @@ services:
       - --sql-mode=TRADITIONAL
     ports:
       # .env.example 默认使用 3307，避免和本机已有 MySQL 的 3306 端口冲突
-      - "${MYSQL_PORT:-3307}:3306"
+      - "127.0.0.1:${MYSQL_PORT:-3307}:3306"
     volumes:
       - deepsearch_mysql_data:/var/lib/mysql
       # 只读挂载初始化 SQL，容器首次创建数据目录时会自动执行
@@ -58,8 +58,9 @@ services:
     environment:
       # 容器网络内访问数据库走服务名，覆盖 .env 里的 localhost
       MYSQL_HOST: mysql
+      MYSQL_PORT: "3306"
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
     volumes:
       # 会话产物、上传附件与日志落 volume，容器重建不丢失
       - app_output:/app/app/output

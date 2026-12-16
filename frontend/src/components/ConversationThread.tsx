@@ -3,7 +3,7 @@ import {
   CheckCircleOutlined,
   ClockCircleOutlined,
   CloseCircleOutlined,
-  CloudServerOutlined,
+  GlobalOutlined, ArrowUpOutlined,
   DatabaseOutlined,
   DownloadOutlined,
   FileMarkdownOutlined,
@@ -13,9 +13,9 @@ import {
   StopOutlined,
   ToolOutlined,
 } from "@ant-design/icons";
-import { Button, Tooltip } from "antd";
+import { Button, Tooltip, message } from "antd";
 import { useEffect, useRef, useState } from "react";
-import { getDownloadUrl } from "../lib/api";
+import { downloadFile, saveBlob } from "../lib/api";
 import { MarkdownRenderer } from "./MarkdownRenderer";
 import type { MonitorMessage, OutputFile } from "../types";
 
@@ -30,41 +30,33 @@ export interface ChatTurn {
 }
 
 interface ConversationThreadProps {
+  allowKnowledge: boolean;
+  onPrompt: (q: string) => void;
   turns: ChatTurn[];
 }
 
-const AGENT_CAPABILITIES = [
-  {
-    tool: "网络搜索",
-    title: "公开信息检索",
-    desc: "接入 Tavily，抓取最新新闻、政策与行业资料，返回带来源链接的原始证据。",
-    icon: <CloudServerOutlined aria-hidden />,
-  },
-  {
-    tool: "结构化查询",
-    title: "业务数据统计",
-    desc: "自动发现表名与字段，执行 SQL 完成库存、销售、区域维度的聚合分析。",
-    icon: <DatabaseOutlined aria-hidden />,
-  },
-  {
-    tool: "知识库",
-    title: "内部文档问答",
-    desc: "向量检索私有知识库，返回带出处与页码的原文片段，支撑可核对结论。",
-    icon: <FileSearchOutlined aria-hidden />,
-  },
-  {
-    tool: "附件读取",
-    title: "上传文件解析",
-    desc: "解析 PDF、Word、Excel、Markdown 与纯文本，把用户材料纳入研究上下文。",
-    icon: <FileTextOutlined aria-hidden />,
-  },
-  {
-    tool: "成果交付",
-    title: "报告生成与导出",
-    desc: "多来源信息汇总为 Markdown 研究报告，并按需转换为 PDF 落盘交付。",
-    icon: <FileMarkdownOutlined aria-hidden />,
-  },
+const examples = [
+  { title: "市场调研", text: "检索直播电商的新趋势，附公开来源和发布日期", icon: <GlobalOutlined /> },
+  { title: "数据分析", text: "查询销量前五名的商品，列出数量和统计口径", icon: <DatabaseOutlined /> },
+  { title: "文档研读", text: "从知识库提炼 2025 年第四季度货币政策要点，标注页码", icon: <FileSearchOutlined /> }
 ];
+
+function ResearchMark() {
+  return (
+    <svg className="research-mark" viewBox="0 0 164 104" aria-hidden="true">
+      <defs>
+        <linearGradient id="orbit" x1="0" x2="1" y1="0" y2="1">
+          <stop stopColor="#79e7ff"/><stop offset=".5" stopColor="#898bff"/><stop offset="1" stopColor="#dea6ff"/>
+        </linearGradient>
+      </defs>
+      <g fill="none" stroke="url(#orbit)" strokeWidth="1.4">
+        {Array.from({length: 14},(_,i) =>
+          <ellipse key={i} cx="82" cy="52" rx="57" ry="19" transform={`rotate(${i*6-39} 82 52)`} />)}
+      </g>
+      <circle cx="82" cy="52" r="6" fill="#e0e7ff" />
+    </svg>
+  );
+}
 
 function formatTime(value: string): string {
   const date = new Date(value);
@@ -246,7 +238,7 @@ function ArtifactShelf({ files }: { files: OutputFile[] }) {
             <Button
               aria-label={`下载 ${file.name}`}
               className="artifact-download"
-              href={getDownloadUrl(file.path)}
+              onClick={() => void downloadFile(file.path, file.name)}
               icon={<DownloadOutlined />}
               shape="circle"
             />
@@ -307,9 +299,12 @@ function AssistantMessage({
 
   const durationLabel = getThinkingDuration(events, timestamp, isRunning, now);
   const isCancelled = events.some((event) => event.event === "task_cancelled");
+  const status = events.find(event => event.event === "task_finished")?.data?.status;
+  const completed = isCancelled || status === "cancelled" ? "已取消" :
+    status === "timeout" ? "已超时" : status === "failed" ? "任务失败" : "已完成";
   const syncLabel = isRunning
     ? `生成中 · 思考 ${durationLabel}`
-    : `${isCancelled ? "已取消" : "已同步"} · 用时 ${durationLabel}`;
+    : events.length ? `${completed} · 用时 ${durationLabel}` : "会话记录";
 
   return (
     <article className="chat-message chat-message--assistant">
@@ -320,9 +315,9 @@ function AssistantMessage({
           <time>{syncLabel}</time>
         </div>
 
-        <details
+        {(isRunning || events.length > 0) && <details
           className="thinking-block"
-          open={isRunning || events.length > 0}
+          open={isRunning}
         >
           <summary>
             <span>
@@ -332,11 +327,18 @@ function AssistantMessage({
             <strong>{events.length}</strong>
           </summary>
           <ThinkingTimeline events={events} />
-        </details>
+        </details>}
 
         {result ? (
           <div className="assistant-answer">
             <MarkdownRenderer content={result} />
+            <div className="answer-actions">
+              <Button onClick={async () => {
+                try { await navigator.clipboard.writeText(result); message.success("已复制"); }
+                catch { message.error("请允许剪贴板访问或手动复制"); }
+              }}>复制</Button>
+              <Button onClick={() => saveBlob(new Blob([result], {type:"text/markdown"}), "研究答复.md")}>导出 Markdown</Button>
+            </div>
           </div>
         ) : (
           <div className="assistant-answer assistant-answer--pending">
@@ -348,7 +350,7 @@ function AssistantMessage({
           </div>
         )}
 
-        <details
+        {files.length > 0 && <details
           className="thinking-block artifact-block"
           open={files.length > 0}
         >
@@ -360,36 +362,29 @@ function AssistantMessage({
             <strong>{files.length}</strong>
           </summary>
           <ArtifactShelf files={files} />
-        </details>
+        </details>}
       </div>
     </article>
   );
 }
 
-export function ConversationThread({ turns }: ConversationThreadProps) {
+export function ConversationThread({ turns, onPrompt, allowKnowledge }: ConversationThreadProps) {
   if (turns.length === 0) {
     return (
       <div className="conversation-empty">
         <div className="empty-examples">
           <div className="empty-examples-copy">
-            <span className="panel-kicker">SYSTEM CAPABILITIES</span>
-            <h3>一主三从，五个工具位已就绪</h3>
-            <p>
-              主智能体负责拆解任务、调度专家助手并汇总结果，执行轨迹与产出文件会实时回传至对话流。
-            </p>
+            <ResearchMark />
+            <h3>今天想研究什么？</h3>
+            <p>提出问题或上传资料，结合{allowKnowledge ? "知识库、" : ""}业务数据和公开信息查找答案。</p>
           </div>
-
-          <div className="capability-grid" aria-label="系统能力总览">
-            {AGENT_CAPABILITIES.map((item) => (
-              <article className="capability-card" key={item.tool}>
-                <span className="capability-icon">{item.icon}</span>
-                <span className="capability-copy">
-                  <span>{item.tool}</span>
-                  <strong>{item.title}</strong>
-                  <small>{item.desc}</small>
-                </span>
-              </article>
-            ))}
+          <div className="research-examples" aria-label="推荐问题">
+            {examples.slice(0, allowKnowledge ? 3 : 2).map(item =>
+              <button type="button" key={item.title} onClick={() => onPrompt(item.text)}>
+                <span className="example-title">{item.icon}{item.title}<ArrowUpOutlined /></span>
+                <span>{item.text}</span>
+              </button>
+            )}
           </div>
         </div>
       </div>

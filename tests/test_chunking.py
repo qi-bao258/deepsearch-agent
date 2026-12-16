@@ -15,14 +15,17 @@ from app.knowledge.local_kb import (
     OVERLAP_CHARS,
     detect_heading,
     split_text,
-    split_xlsx_rows,
     split_text_recursive,
+    split_xlsx_rows,
 )
 
 
 def _make_report_text(paragraphs: int = 40) -> str:
     """合成一份典型研报文本：多个段落，每段若干完整句"""
-    sentence = "贝莱德智库认为2026年全球经济增长将呈现结构性放缓态势，人工智能投资仍是核心主题。"
+    sentence = (
+        "贝莱德智库认为2026年全球经济增长将呈现结构性放缓态势，"
+        "人工智能投资仍是核心主题。"
+    )
     paragraph = sentence * 4  # 每段约 192 字
     return "\n\n".join([paragraph] * paragraphs)
 
@@ -70,7 +73,7 @@ class TestSentenceOverlap:
     def test_overlap_is_whole_sentences(self):
         """相邻块的重叠区必须是完整句，而不是旧版的半截字符"""
         chunks = split_text(_make_report_text(12), size=600)
-        for prev, cur in zip(chunks, chunks[1:]):
+        for prev, cur in zip(chunks, chunks[1:], strict=False):
             # 若存在重叠，重叠区应是 prev 的尾部完整句
             overlap = ""
             for i in range(len(prev), 0, -1):
@@ -89,7 +92,9 @@ class TestSentenceOverlap:
 
 class TestXlsxRows:
     def test_rows_grouped_with_header(self):
-        sheet = "# 工作表: 销量\n" + "\n".join(f"药品{i} | 100 | 2026-{i % 12 + 1:02d}" for i in range(120))
+        sheet = "# 工作表: 销量\n" + "\n".join(
+            f"药品{i} | 100 | 2026-{i % 12 + 1:02d}" for i in range(120)
+        )
         chunks = split_xlsx_rows(sheet, rows_per_chunk=50)
         assert len(chunks) == 3  # 120 行 → 50/50/20
         assert all("# 工作表: 销量" in c for c in chunks), "每组行都带工作表名"

@@ -1,7 +1,7 @@
 /**
  * 登录会话管理（前端访问控制的核心）
  *
- * 身份模型：访问令牌即账号（admin / assistant 由后端按 token 判定）。
+ * 账号登录使用短期会话令牌，旧部署可继续配置静态令牌。
  * 会话保存在 sessionStorage——关闭浏览器标签即自动退出，避免公用电脑残留凭据。
  *
  * 职责：
@@ -55,7 +55,12 @@ export function hasManualSession(): boolean {
   return Boolean(sessionStorage.getItem(SESSION_KEY));
 }
 
-export function saveSession(token: string, role: string): void {
+export async function saveSession(token: string, role: string) {
+  const bytes = new TextEncoder().encode(token);
+  const hash = token && crypto.subtle
+    ? Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes))).join("-")
+    : token ? createPrivateScope() : "local";
+  sessionStorage.setItem("research_scope", hash);
   sessionStorage.setItem(SESSION_KEY, token);
   sessionStorage.setItem(ROLE_KEY, role);
   sessionActive = true;
@@ -66,7 +71,12 @@ export function getStoredRole(): string | null {
 }
 
 export function clearSession(): void {
+  sessionStorage.removeItem("research_scope");
   sessionStorage.removeItem(SESSION_KEY);
   sessionStorage.removeItem(ROLE_KEY);
   sessionActive = false;
+}
+
+function createPrivateScope() {
+  return crypto.getRandomValues(new Uint32Array(4)).join("-");
 }

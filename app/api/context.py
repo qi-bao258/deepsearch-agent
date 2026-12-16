@@ -71,3 +71,7 @@ def reset_session_context(
     _session_dir_ctx.reset(session_token)
     if thread_token is not None:
         _thread_id_ctx.reset(thread_token)
+
+
+# HTTP tasks explicitly opt in after authentication.
+kb_allowed = ContextVar("kb_allowed", default=False)

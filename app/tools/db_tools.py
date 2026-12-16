@@ -14,7 +14,7 @@ from mysql.connector import Error, connect
 
 from app.api.monitor import monitor
 from app.infra.log import logger
-from app.infra.sql_guard import SQLGuardError, guard_sql
+from app.infra.sql_guard import SQLGuardError, guard_identifier, guard_sql
 
 load_dotenv()
 
@@ -35,11 +35,16 @@ def get_db_config():
     所有数据库工具都通过此函数拿到同一份连接参数，避免每个工具重复读取环境变量
     :return: mysql.connector.connect 可直接使用的连接参数
     """
+    reader = os.getenv("MYSQL_READER_USER")
+    if os.getenv("ACCOUNT_AUTH") == "1" and not reader:
+        raise ValueError("账号模式需要独立的业务只读用户")
     config = {
         "host": os.getenv("MYSQL_HOST", "localhost"),
         "port": int(os.getenv("MYSQL_PORT", "3306")),
-        "user": os.getenv("MYSQL_USER"),
-        "password": os.getenv("MYSQL_PASSWORD"),
+        "user": reader or os.getenv("MYSQL_USER"),
+        "password": os.getenv("MYSQL_READER_PASSWORD")
+        if reader
+        else os.getenv("MYSQL_PASSWORD"),
         "database": os.getenv("MYSQL_DATABASE"),
         "charset": os.getenv("MYSQL_CHARSET", "utf8mb4"),
         "collation": os.getenv("MYSQL_COLLATION", "utf8mb4_unicode_ci"),
@@ -99,6 +104,7 @@ def list_sql_tables() -> str:
 
         # 使用 with 管理连接和游标，查询结束后自动释放数据库资源
         with connect(**config) as conn:
+            conn.start_transaction(readonly=True)
             with conn.cursor() as cursor:
                 sql = "SHOW TABLES"
                 _execute_with_timeout(cursor, sql)
@@ -112,7 +118,7 @@ def list_sql_tables() -> str:
                 table_names = [table[0] for table in tables]
                 return f"可用的表有：{', '.join(table_names)}"
     except (Error, ValueError) as e:
-        return f"查询出现异常：{str(e)}"
+        return f"查询失败（{type(e).__name__}），请检查数据库配置和查询条件。"
 
 
 @tool
@@ -158,6 +164,7 @@ def get_table_data(table_name) -> str:
     try:
         config = get_db_config()
         with connect(**config) as conn:
+            conn.start_transaction(readonly=True)
             with conn.cursor() as cursor:
                 # 表名已通过 guard_identifier 白名单校验，此处拼接是安全的
                 sql = f"SELECT * FROM {table_name} LIMIT 100"
@@ -189,7 +196,7 @@ def get_table_data(table_name) -> str:
                 data_str = "\n".join(results)
                 return f"{header_str}\n{data_str}"
     except (Error, ValueError) as e:
-        return f"查询出现异常：{str(e)}"
+        return f"查询失败（{type(e).__name__}），请检查数据库配置和查询条件。"
 
 
 @tool
@@ -230,9 +237,10 @@ def execute_sql_query(query) -> str:
     try:
         config = get_db_config()
         with connect(**config) as conn:
+            conn.start_transaction(readonly=True)
             with conn.cursor() as cursor:
                 # 使用护栏处理后的语句，确保 LIMIT 约束与关键字校验都已生效
-                logger.info(f"执行 SQL: {guarded.sql}")
+                logger.info("执行只读查询")
                 _execute_with_timeout(cursor, guarded.sql)
 
                 # 无结果集时统一返回提示，避免工具调用直接抛错给模型
@@ -253,8 +261,8 @@ def execute_sql_query(query) -> str:
                 data_str = "\n".join(results)
                 return f"{header_str}\n{data_str}"
     except (Error, ValueError) as e:
-        logger.error(f"数据库查询异常: {e}")
-        return f"查询出现异常：{str(e)}"
+        logger.error(f"数据库查询异常: {type(e).__name__}")
+        return f"查询失败（{type(e).__name__}），请检查数据库配置和查询条件。"
 
 
 if __name__ == "__main__":

@@ -1,0 +1,8 @@
+[
+ ["润色：本月营收增长",false,"fast"],
+ ["翻译：research",false,"fast"],
+ ["改写：报告中的最新数据",false,"standard"],
+ ["用一句话概括本材料",true,"standard"],
+ ["对比两季度订单",false,"standard"],
+ ["那去年呢？",false,"standard"]
+]

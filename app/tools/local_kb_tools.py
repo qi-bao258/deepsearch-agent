@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import os
 
+import requests
 from langchain_core.tools import tool
 
 from app.api.monitor import monitor
@@ -27,7 +28,7 @@ def _ensure_index() -> dict | None:
 
     :return: 新建索引时返回统计信息，已存在则返回 None
     """
-    if local_kb.index_exists():
+    if local_kb.index_exists() or local_kb.keyword_snapshot():
         return None
 
     def _progress(step: int, total: int) -> None:
@@ -38,7 +39,13 @@ def _ensure_index() -> dict | None:
                 args={"progress": round(step / total, 2)},
             )
 
-    return local_kb.rebuild_index(progress=_progress)
+    try:
+        return local_kb.rebuild_index(progress=_progress)
+    except requests.RequestException:
+        if not local_kb.keyword_snapshot():
+            raise
+        monitor.report_tool(tool_name="向量服务不可用，已切换关键词检索")
+        return None
 
 
 @tool
@@ -75,7 +82,7 @@ def list_knowledge_bases() -> str:
             lines.append(f"- 分类：{category}；片段数：{count}；包含文档：{docs}")
         return "\n".join(lines)
     except Exception as e:
-        return f"查询知识库信息异常，无可用知识库，异常信息：{str(e)}"
+        return f"查询知识库信息异常，无可用知识库，异常信息：{type(e).__name__}"
 
 
 @tool
@@ -122,15 +129,17 @@ def ask_knowledge_base(question: str, category: str = "", top_k: int = 0) -> str
             )
 
         blocks = [f"问题：{question}"]
+        if local_kb.keyword_snapshot():
+            blocks.append("向量索引不可用，以下为 BM25 关键词匹配。")
         for index, (score, chunk) in enumerate(results, start=1):
-            page_info = f" 第{chunk.page}页" if chunk.page else ""
-            source = f"{chunk.category}/{chunk.source}{page_info}"
+            source = f"{chunk.category}/{chunk.source}"
             blocks.append(
-                f"\n[片段{index}] 来源：{source}；相关度：{score:.3f}\n{chunk.text}"
+                f"\n[片段{index}] 来源：{source}；相关度：{score:.3f}\n"
+                f"{local_kb.cited_text(chunk)}"
             )
         return "\n".join(blocks)
     except Exception as e:
-        return f"知识库检索失败，错误原因：{str(e)}"
+        return f"知识库检索失败，错误原因：{type(e).__name__}"
 
 
 if __name__ == "__main__":

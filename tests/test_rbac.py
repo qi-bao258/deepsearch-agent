@@ -48,6 +48,7 @@ async def fake_run(query: str, session_id: str) -> None:
     """run_deep_agent 的可观测假实现，避免真实 LLM 调用"""
     fake_run.executed.append(session_id)
 
+
 fake_run.executed: list[str] = []
 
 
@@ -77,7 +78,10 @@ class TestRoleResolution:
         resp = client.get("/api/auth/whoami", headers=_auth("legacy-token"))
         assert resp.json()["role"] == "admin"
         # 旧账号可以访问 KB 端点（行为与升级前一致）
-        assert client.get("/api/kb/categories", headers=_auth("legacy-token")).status_code == 200
+        assert (
+            client.get("/api/kb/categories", headers=_auth("legacy-token")).status_code
+            == 200
+        )
 
     def test_auth_disabled_treated_as_admin(self, tmp_path, monkeypatch):
         """鉴权未启用（本机调试）：视为管理员"""
@@ -165,7 +169,10 @@ class TestAssistantRestrictions:
         )
         assert resp.status_code == 200
         assert resp.json()["status"] == "started"
-    def test_assistant_upload_attachments_allowed(self, rbac_client, monkeypatch, tmp_path):
+
+    def test_assistant_upload_attachments_allowed(
+        self, rbac_client, monkeypatch, tmp_path
+    ):
         """上传会话附件属于基础研搜能力，对助理账号开放"""
         monkeypatch.setattr(server_module, "updated_dir", tmp_path / "updated")
         resp = rbac_client.post(
@@ -214,6 +221,76 @@ class TestWebSocketTokens:
             assert ws.receive_json()["type"] == "pong"
 
     def test_wrong_token_ws_rejected(self, rbac_client):
-        with pytest.raises(Exception):
+        from starlette.websockets import WebSocketDisconnect
+
+        with pytest.raises(WebSocketDisconnect):
             with rbac_client.websocket_connect("/ws/abc123?token=wrong"):
                 pass
+
+
+def test_scoped_files(rbac_client, tmp_path, monkeypatch):
+    from app.api import server
+
+    monkeypatch.setattr(server, "output_dir", tmp_path)
+    folder = tmp_path / ("session_" + server._scope(ADMIN_TOKEN) + "same")
+    folder.mkdir()
+    report = folder / "demo.md"
+    report.write_text("demo")
+    for endpoint, path in [("files", folder), ("download", report)]:
+        url = "/api/" + endpoint
+        params = {"path": str(path)}
+        assert (
+            rbac_client.get(url, params=params, headers=_auth(ADMIN_TOKEN)).status_code
+            == 200
+        )
+        assert (
+            rbac_client.get(
+                url, params=params, headers=_auth(ASSISTANT_TOKEN)
+            ).status_code
+            == 403
+        )
+
+
+def test_subprotocol_scope(rbac_client):
+    import base64
+
+    from app.api import server
+
+    protocol = "auth." + base64.urlsafe_b64encode(
+        ASSISTANT_TOKEN.encode()
+    ).decode().rstrip("=")
+    with rbac_client.websocket_connect(
+        "/ws/same", subprotocols=[protocol, "deepsearch"]
+    ) as ws:
+        assert ws.accepted_subprotocol == "deepsearch"
+        assert (
+            server._scope(ASSISTANT_TOKEN) + "same" in server.manager.active_connections
+        )
+        assert (
+            server._scope(ADMIN_TOKEN) + "same" not in server.manager.active_connections
+        )
+
+
+def test_ws_origin(rbac_client):
+    from starlette.websockets import WebSocketDisconnect
+
+    with pytest.raises(WebSocketDisconnect):
+        with rbac_client.websocket_connect(
+            "/ws/x?token=" + ADMIN_TOKEN, headers={"origin": "https://invalid.example"}
+        ):
+            pass
+
+
+def test_attachment_scope(rbac_client, tmp_path, monkeypatch):
+    from app.api import server
+
+    monkeypatch.setattr(server, "updated_dir", tmp_path)
+    for token, content in [(ADMIN_TOKEN, b"report"), (ASSISTANT_TOKEN, b"summary")]:
+        response = rbac_client.post(
+            "/api/upload",
+            headers=_auth(token),
+            data={"thread_id": "shared"},
+            files={"files": ("a.txt", content, "text/plain")},
+        )
+        assert response.status_code == 200
+    assert {p.read_bytes() for p in tmp_path.rglob("a.txt")} == {b"report", b"summary"}

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { cancelTask, listSessionFiles, startTask, uploadSessionFiles } from "../lib/api";
+import { getAuthWhoami,cancelTask, listSessionFiles, startTask, uploadSessionFiles } from "../lib/api";
 import { markSessionFinished, recordSessionActivity } from "../lib/history";
 import { getStoredToken, notifySessionExpired } from "../lib/auth";
 import { WS_BASE_URL } from "../lib/config";
@@ -29,6 +29,7 @@ interface SessionOptions {
 
 export function useDeepAgentSession(options?: SessionOptions) {
   const enabled = options?.enabled ?? true;
+  const pendingHistory = useRef<string | null>(null);
   const socketRef = useRef<WebSocket | null>(null);
   const reconnectTimerRef = useRef<number | undefined>(undefined);
   const heartbeatTimerRef = useRef<number | undefined>(undefined);
@@ -63,6 +64,8 @@ export function useDeepAgentSession(options?: SessionOptions) {
   const resetSession = useCallback(() => {
     const nextThreadId = createThreadId();
     storeThreadId(nextThreadId);
+    if (socketRef.current) socketRef.current.onmessage = null;
+    setConnectionState("connecting");
     setThreadId(nextThreadId);
     setEvents([]);
     setFiles([]);
@@ -77,19 +80,25 @@ export function useDeepAgentSession(options?: SessionOptions) {
   }, []);
 
   /** 从历史记录切回某个会话：复用 thread_id（后端存活时上下文还在） */
-  const resumeThread = useCallback((nextThreadId: string, nextSessionPath = "") => {
+  const resumeThread = useCallback((nextThreadId: string, nextSessionPath = "", preview = "") => {
     storeThreadId(nextThreadId);
+    if (nextThreadId !== threadId) {
+      if (socketRef.current) socketRef.current.onmessage = null;
+      setConnectionState("connecting");
+    }
     setThreadId(nextThreadId);
     setEvents([]);
     setFiles([]);
     setSessionPath(nextSessionPath);
     sessionPathRef.current = nextSessionPath;
-    setResult("");
+    uploadedNameSetRef.current.clear();
+    setUploadedItems([]);
+    setResult(preview);
     setLastError("");
     setIsRunning(false);
     setIsCancelling(false);
     setHistoryVersion((version) => version + 1);
-  }, []);
+  }, [threadId]);
 
   const refreshFiles = useCallback(async () => {
     if (!sessionPath) {
@@ -97,6 +106,7 @@ export function useDeepAgentSession(options?: SessionOptions) {
     }
 
     const response = await listSessionFiles(sessionPath);
+    if (sessionPathRef.current !== sessionPath) return;
     if (response.error) {
       throw new Error(response.error);
     }
@@ -123,10 +133,11 @@ export function useDeepAgentSession(options?: SessionOptions) {
       setConnectionState(hadSocket ? "reconnecting" : "connecting");
 
       const token = getStoredToken();
+      const encoded = btoa(String.fromCharCode(...new TextEncoder().encode(token)))
+        .replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
       const socket = new WebSocket(
-        `${WS_BASE_URL}/ws/${encodeURIComponent(threadId)}${
-          token ? `?token=${encodeURIComponent(token)}` : ""
-        }`
+        `${WS_BASE_URL}/ws/${encodeURIComponent(threadId)}`,
+        token ? ["auth." + encoded, "deepsearch"] : ["deepsearch"]
       );
       socketRef.current = socket;
 
@@ -158,6 +169,11 @@ export function useDeepAgentSession(options?: SessionOptions) {
             return;
           }
 
+          if (pendingHistory.current !== null) {
+            recordSessionActivity({threadId, query:pendingHistory.current,sessionPath:sessionPathRef.current});
+            pendingHistory.current = null;
+            setHistoryVersion(version=>version+1);
+          }
           setEvents((previous) => [...previous, payload].slice(-MAX_EVENTS));
 
           if (payload.event === "session_created") {
@@ -171,14 +187,12 @@ export function useDeepAgentSession(options?: SessionOptions) {
           if (payload.event === "task_result") {
             const finalResult = extractString(payload.data, "result");
             setResult(finalResult || payload.message);
-            setIsRunning(false);
-            setIsCancelling(false);
           }
 
           // task_finished 是任务结束的唯一权威终态（后端保证必发）：
           // success / failed / cancelled / timeout 四种状态都会在这里收敛
           if (payload.event === "task_finished") {
-            const status = extractString(payload.data, "status") || "success";
+            const status = extractString(payload.data, "status") || "failed";
             if (status === "success") {
               const finalResult = extractString(payload.data, "result");
               if (finalResult) {
@@ -251,6 +265,10 @@ export function useDeepAgentSession(options?: SessionOptions) {
           setConnectionState("closed");
           return;
         }
+        // 拒绝握手时浏览器只报告 1006，重新验证身份以免无限重连。
+        if(event.code===1006) {
+          void getAuthWhoami().catch(()=>{ /* HTTP 401 由 API 层触发退出 */ });
+        }
         setConnectionState("reconnecting");
         reconnectTimerRef.current = window.setTimeout(connect, 2000);
       };
@@ -274,11 +292,12 @@ export function useDeepAgentSession(options?: SessionOptions) {
       setLastError(error instanceof Error ? error.message : "文件列表刷新失败");
     });
 
+    if (!isRunning) return;
     const timer = window.setInterval(() => {
       refreshFiles().catch((error: unknown) => {
         setLastError(error instanceof Error ? error.message : "文件列表刷新失败");
       });
-    }, isRunning ? 2500 : 6000);
+    }, 2500);
 
     return () => window.clearInterval(timer);
   }, [isRunning, refreshFiles, sessionPath]);
@@ -290,12 +309,14 @@ export function useDeepAgentSession(options?: SessionOptions) {
         throw new Error("请输入研搜任务");
       }
 
+      if (socketRef.current?.readyState !== WebSocket.OPEN) throw new Error("连接未就绪，请稍后重试");
       setIsRunning(true);
       setIsCancelling(false);
       setEvents([]);
       setResult("");
       setLastError("");
       try {
+        pendingHistory.current = cleanQuery;
         const response = await startTask(cleanQuery, threadId);
         if (response.thread_id && response.thread_id !== threadId) {
           storeThreadId(response.thread_id);
@@ -303,16 +324,19 @@ export function useDeepAgentSession(options?: SessionOptions) {
         }
         // 写入/刷新会话历史（effect 内 WS 终态回填状态与摘要）
         const activeThreadId = response.thread_id || threadId;
-        recordSessionActivity({
+        if (pendingHistory.current !== null) recordSessionActivity({
           threadId: activeThreadId,
           query: cleanQuery,
           sessionPath: sessionPathRef.current
         });
+        pendingHistory.current = null;
         setHistoryVersion((version) => version + 1);
         return response;
       } catch (error) {
+        pendingHistory.current = null;
         setIsRunning(false);
         setIsCancelling(false);
+        setResult(error instanceof Error ? error.message : "任务启动失败");
         throw error;
       }
     },
@@ -348,11 +372,8 @@ export function useDeepAgentSession(options?: SessionOptions) {
 
       const nextItems = items.filter((item) => !uploadedNameSetRef.current.has(item.name));
 
-      if (nextItems.length === 0) {
-        return {
-          status: "uploaded",
-          files: Array.from(uploadedNameSetRef.current)
-        };
+      if (nextItems.length !== items.length) {
+        throw new Error("存在同名附件，请重命名后重新选择");
       }
 
       setIsUploading(true);
@@ -362,13 +383,16 @@ export function useDeepAgentSession(options?: SessionOptions) {
           nextItems.map((item) => item.raw),
           threadId
         );
+        const accepted = nextItems.filter(item => response.files.includes(item.name));
+        if (!accepted.length) throw new Error("没有文件上传成功，请检查文件名和格式");
+        accepted.forEach(item=>uploadedNameSetRef.current.add(item.name));
         setUploadedItems((previous) => {
           const names = new Set(previous.map((item) => item.name));
           const next = [...previous];
-          nextItems.forEach((item) => {
+          accepted.forEach((item) => {
             if (!names.has(item.name)) {
               names.add(item.name);
-              uploadedNameSetRef.current.add(item.name);
+
               next.push(item);
             }
           });

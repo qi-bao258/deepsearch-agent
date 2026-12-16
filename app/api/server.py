@@ -7,7 +7,8 @@ WebSocket 长连接。HTTP 接口只做轻量调度，真正的 DeepAgents 执�
 
 安全与稳定性约束（对应上线审计 P0-1 / P0-3 / P0-6 / P0-7 / P1-10）：
 - thread_id 在 /api/task、/api/upload、/ws 三处统一走正则白名单，杜绝目录穿越；
-- 可选 Bearer Token 鉴权（APP_AUTH_TOKEN 助理账号 / ADMIN_TOKEN 管理员账号）：留空=未启用（仅限本机调试），
+- 可选 Bearer Token 鉴权（APP_AUTH_TOKEN 助理账号 / ADMIN_TOKEN 管理员账号）
+  留空仅限本机调试，
   配置后所有 /api 与 /ws 强制校验；助理账号对知识库管理端点（/api/kb/*）一律 403；
 - 并发任务上限（MAX_CONCURRENT_TASKS）与 query 长度上限，防止配额被刷爆；
 - 启动时集中校验配置，缺什么一次性报全；停机时取消后台任务并等待退出；
@@ -15,6 +16,8 @@ WebSocket 长连接。HTTP 接口只做轻量调度，真正的 DeepAgents 执�
 """
 
 import asyncio
+import base64
+import hashlib
 import os
 import re
 import threading
@@ -34,11 +37,16 @@ from fastapi import (
     WebSocket,
     WebSocketDisconnect,
 )
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel
+from starlette.concurrency import run_in_threadpool
 
 from app.agent.main_agent import run_deep_agent
+from app.api import accounts
+from app.api.context import kb_allowed
 from app.api.monitor import manager
 from app.infra.log import logger
 from app.infra.settings import (
@@ -68,7 +76,9 @@ ADMIN_TOKEN = os.getenv("ADMIN_TOKEN", "").strip()
 # 允许的前端来源，逗号分隔；生产环境必须收敛到实际域名
 CORS_ALLOW_ORIGINS = [
     origin.strip()
-    for origin in os.getenv("CORS_ALLOW_ORIGINS", "http://localhost:5173").split(",")
+    for origin in os.getenv(
+        "CORS_ALLOW_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173"
+    ).split(",")
     if origin.strip()
 ]
 
@@ -80,7 +90,7 @@ _THREAD_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
 def _valid_thread_id(thread_id: str) -> bool:
     """thread_id 是否通过白名单校验"""
-    return bool(thread_id) and bool(_THREAD_ID_PATTERN.match(thread_id))
+    return bool(thread_id) and bool(_THREAD_ID_PATTERN.fullmatch(thread_id))
 
 
 # ---------------------------------------------------------------------------
@@ -89,7 +99,7 @@ def _valid_thread_id(thread_id: str) -> bool:
 # admin（ADMIN_TOKEN）：全部操作权限，含知识库上传/重建等敏感操作；
 # assistant（APP_AUTH_TOKEN）：仅基础研搜检索类任务——提问、上传会话附件、
 #   查看与下载自己的任务产物；知识库管理端点（/api/kb/*）一律 403。
-# 角色由所持 token 决定，不自建用户表/注册登录（见 docs 的权限评估结论）。
+# MySQL 会话按账号和权限域隔离，静态令牌沿用原有身份。
 # ---------------------------------------------------------------------------
 
 ROLE_ADMIN = "admin"
@@ -97,6 +107,21 @@ ROLE_ASSISTANT = "assistant"
 
 # 参与鉴权校验的全部 token（去空）
 VALID_TOKENS = {t for t in (AUTH_TOKEN, ADMIN_TOKEN) if t}
+
+
+def _scope(token: str) -> str:
+    if not (VALID_TOKENS or accounts.enabled):
+        return ""
+    return hashlib.sha256(token.encode()).hexdigest()[:24] + "_"
+
+
+def _owns(path: Path, root: Path, request: Request) -> bool:
+    if not path.is_relative_to(root):
+        return False
+    parts = path.relative_to(root).parts
+    return not (VALID_TOKENS or accounts.enabled) or bool(
+        parts and parts[0].startswith("session_" + request.state.scope)
+    )
 
 
 def _resolve_role(bearer_header: str) -> str:
@@ -138,7 +163,9 @@ def _safe_upload_name(filename: Optional[str]) -> Optional[str]:
     return safe_name
 
 
-async def _save_uploaded_file(file: UploadFile, target_path: Path, max_size: int) -> int:
+async def _save_uploaded_file(
+    file: UploadFile, target_path: Path, max_size: int
+) -> int:
     """
     分块写入上传文件并返回字节数；超限立即中断并清理残片
 
@@ -153,7 +180,7 @@ async def _save_uploaded_file(file: UploadFile, target_path: Path, max_size: int
                     buffer.close()
                     target_path.unlink(missing_ok=True)
                     raise UploadError(
-                        f"文件 {target_path.name} 超过 {max_size // 1024 // 1024} MB 上限",
+                        f"文件 {target_path.name} 超过 {max_size // 1024 // 1024} MB",
                         code=FILE_ERROR,
                     )
                 buffer.write(chunk)
@@ -193,7 +220,11 @@ async def lifespan(_app: FastAPI):
                 "可读错误提示，其余功能不受影响"
             )
 
-    if not VALID_TOKENS:
+    if accounts.enabled:
+        await run_in_threadpool(accounts.check_ready)
+    if ADMIN_TOKEN and ADMIN_TOKEN == AUTH_TOKEN:
+        raise RuntimeError("两个角色必须使用不同令牌")
+    if not (VALID_TOKENS or accounts.enabled):
         logger.warning(
             "APP_AUTH_TOKEN / ADMIN_TOKEN 均未配置，接口鉴权未启用——"
             "仅限本机调试使用，对外部署前必须配置（见 .env.example）"
@@ -236,47 +267,72 @@ output_dir.mkdir(exist_ok=True)
 updated_dir = project_root / "updated"
 updated_dir.mkdir(exist_ok=True)
 
+if accounts.enabled:
+    app.include_router(accounts.router)
+
+
+@app.get("/api/auth/methods")
+def methods():
+    return {"password": accounts.enabled, "token": bool(VALID_TOKENS)}
+
+
+async def principal(token):
+    if token in VALID_TOKENS:
+        return _resolve_role("Bearer " + token), _scope(token), None
+    if accounts.enabled:
+        user = await run_in_threadpool(accounts.identity, token)
+        if user:
+            return user["role"], user["scope"] + "_", user
+    return None
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_error(request, exc):
+    if request.url.path.startswith(("/api/auth/", "/api/users")):
+        return JSONResponse({"detail": "请检查账号、密码长度与角色格式"}, 422)
+    return await request_validation_exception_handler(request, exc)
+
+
+@app.exception_handler(accounts.mysql.Error)
+async def database_error(request, exc):
+    logger.error("账号数据库不可用 errno=%s", exc.errno)
+    return JSONResponse({"detail": "账号服务暂不可用，请稍后重试"}, 503)
+
+
+@app.middleware("http")
+async def auth_middleware(request: Request, call_next):
+    request.state.scope = ""
+    request.state.role = ROLE_ADMIN
+    path = request.url.path
+    if (
+        request.method != "OPTIONS"
+        and path.startswith("/api")
+        and path not in {"/api/auth/login", "/api/auth/methods"}
+        and (accounts.enabled or VALID_TOKENS)
+    ):
+        header = request.headers.get("authorization", "")
+        try:
+            resolved = await principal(
+                header[7:] if header.startswith("Bearer ") else ""
+            )
+        except accounts.mysql.Error as exc:
+            return await database_error(request, exc)
+        if not resolved:
+            return JSONResponse({"code": 40100, "message": "请重新登录"}, 401)
+        request.state.role, request.state.scope, request.state.user = resolved
+    return await call_next(request)
+
+
 # 跨域来源收敛到实际前端地址（P0-3）：通配符 + credentials 的组合
 # 会被浏览器拒绝，也等于把接口暴露给任意来源的页面
 app.add_middleware(
     CORSMiddleware,
     allow_origins=CORS_ALLOW_ORIGINS,
+    expose_headers=["Content-Disposition"],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
-
-
-@app.middleware("http")
-async def auth_middleware(request: Request, call_next):
-    """
-    可选 Bearer Token 鉴权与角色解析（P0-3 / RBAC）。
-
-    APP_AUTH_TOKEN / ADMIN_TOKEN 任一配置后，所有 /api 前缀接口都要求携带
-    `Authorization: Bearer <token>`；/health 探针不参与鉴权，
-    避免负载均衡器因缺 token 把实例判死。
-    校验通过后按 token 解析账号角色（admin / assistant）写入 request.state，
-    供 KB 等敏感端点做权限校验。WebSocket 在连接处理里用 query 参数做同一校验。
-    """
-    if request.method == "OPTIONS":
-        # CORS 预检请求（浏览器自动发出）按规范不携带凭据，若在此拦截会
-        # 导致所有带 Authorization 头的 API 请求被浏览器判定为跨域失败。
-        # 直接放行给内层 CORSMiddleware 应答，角色按最低权限占位。
-        request.state.role = ROLE_ASSISTANT
-        return await call_next(request)
-
-    if VALID_TOKENS and request.url.path.startswith("/api"):
-        header = request.headers.get("authorization", "")
-        if header not in {f"Bearer {token}" for token in VALID_TOKENS}:
-            return JSONResponse(
-                status_code=401,
-                content={"code": 40100, "message": "未授权：缺少或错误的 Bearer Token"},
-            )
-        request.state.role = _resolve_role(header)
-    else:
-        # 鉴权未启用（本机调试）：视为管理员，KB 写端点另有 503 红线兜底
-        request.state.role = ROLE_ADMIN
-    return await call_next(request)
 
 
 class TaskRequest(BaseModel):
@@ -338,7 +394,9 @@ async def _retire_old_task(thread_id: str) -> None:
         return
 
     old_task.cancel()
-    done, still_running = await asyncio.wait({old_task}, timeout=TASK_REPLACE_WAIT_SECONDS)
+    done, still_running = await asyncio.wait(
+        {old_task}, timeout=TASK_REPLACE_WAIT_SECONDS
+    )
     for task in done:
         # 取出已结束任务的异常，避免 asyncio 的"异常未被读取"告警
         if not task.cancelled() and task.exception():
@@ -394,14 +452,16 @@ async def whoami(request: Request):
 
     :return: {"role": "admin" | "assistant", "auth_enabled": bool}
     """
+    user = getattr(request.state, "user", None)
     return {
+        **({"username": user["username"], "id": user["id"]} if user else {}),
         "role": _request_role(request),
-        "auth_enabled": bool(VALID_TOKENS),
+        "auth_enabled": bool(VALID_TOKENS or accounts.enabled),
     }
 
 
 @app.post("/api/task")
-async def run_task(request: TaskRequest):
+async def run_task(request: TaskRequest, http: Request):
     """
     启动一次 DeepAgents 后台任务。
 
@@ -434,24 +494,36 @@ async def run_task(request: TaskRequest):
         )
 
     # 同一会话重复提交：先取消并等待旧任务退出，再启动新任务（P1-10）
+    public_id = thread_id
+    thread_id = http.state.scope + thread_id
     await _retire_old_task(thread_id)
+    if thread_id in active_tasks:
+        raise HTTPException(409, "上一任务尚未退出，请稍后重试")
+    if sum(not t.done() for t in active_tasks.values()) >= MAX_CONCURRENT_TASKS:
+        raise HTTPException(429, "并发已满")
 
     # create_task 把长耗时 Agent 执行交给事件循环，接口本身不用等待最终结果
-    task = asyncio.create_task(run_deep_agent(query, thread_id))
+    permission = kb_allowed.set(_request_role(http) == ROLE_ADMIN)
+    try:
+        task = asyncio.create_task(run_deep_agent(query, thread_id))
+    finally:
+        kb_allowed.reset(permission)
     active_tasks[thread_id] = task
     task.add_done_callback(lambda finished_task: _forget_task(thread_id, finished_task))
 
-    return {"status": "started", "thread_id": thread_id}
+    return {"status": "started", "thread_id": public_id}
 
 
 @app.post("/api/task/{thread_id}/cancel")
-async def cancel_task(thread_id: str):
+async def cancel_task(thread_id: str, request: Request):
     """
     取消指定 thread_id 对应的后台 Agent 任务。
 
     注意：取消会向 asyncio.Task 注入 CancelledError。若底层第三方工具正在执行不可中断
     的同步阻塞调用，任务可能需要等该调用返回后才会真正结束。
     """
+    public_id = thread_id
+    thread_id = request.state.scope + thread_id
     task = active_tasks.get(thread_id)
     if not task or task.done():
         active_tasks.pop(thread_id, None)
@@ -460,22 +532,24 @@ async def cancel_task(thread_id: str):
     # 先发取消信号，再短暂等待协程响应；底层阻塞时返回 cancelling 让前端继续展示
     task.cancel()
     try:
-        await asyncio.wait_for(task, timeout=1.0)
+        await asyncio.wait_for(asyncio.shield(task), timeout=1.0)
     except asyncio.CancelledError:
         _forget_task(thread_id, task)
-        return {"status": "cancelled", "thread_id": thread_id}
+        return {"status": "cancelled", "thread_id": public_id}
     except asyncio.TimeoutError:
-        return {"status": "cancelling", "thread_id": thread_id}
-    except Exception as e:
+        return {"status": "cancelling", "thread_id": public_id}
+    except Exception:
         _forget_task(thread_id, task)
-        return {"status": "cancelled", "thread_id": thread_id, "message": str(e)}
+        return {"status": "cancelled", "thread_id": public_id}
 
     _forget_task(thread_id, task)
-    return {"status": "cancelled", "thread_id": thread_id}
+    return {"status": "cancelled", "thread_id": public_id}
 
 
 @app.post("/api/upload")
-async def upload_files(files: List[UploadFile] = File(...), thread_id: str = Form(...)):
+async def upload_files(
+    request: Request, files: List[UploadFile] = File(...), thread_id: str = Form(...)
+):
     """
     文件上传接口 (File Upload)。
 
@@ -497,6 +571,7 @@ async def upload_files(files: List[UploadFile] = File(...), thread_id: str = For
         )
 
     # 上传文件先按会话隔离保存，避免不同任务读取到彼此的附件
+    thread_id = request.state.scope + thread_id
     target_dir = updated_dir / f"session_{thread_id}"
     target_dir.mkdir(parents=True, exist_ok=True)
 
@@ -523,7 +598,7 @@ async def upload_files(files: List[UploadFile] = File(...), thread_id: str = For
 
 
 @app.get("/api/download")
-async def download_file(path: str):
+async def download_file(path: str, request: Request):
     """
     文件下载接口 (File Download)。
 
@@ -539,12 +614,14 @@ async def download_file(path: str):
         abs_path = Path(path).resolve()
         output_abs = output_dir.resolve()
 
-        if not abs_path.is_relative_to(output_abs):
+        if not _owns(abs_path, output_abs, request):
+            if VALID_TOKENS or accounts.enabled:
+                return JSONResponse({"error": "禁止访问"}, status_code=403)
             return {"error": "拒绝访问: 只能下载输出目录下的文件"}
     except Exception:
         return {"error": "无效的路径参数"}
 
-    if not abs_path.exists():
+    if not abs_path.is_file():
         return {"error": "文件不存在"}
 
     # FileResponse 会以流式响应返回文件内容，并让浏览器使用原文件名下载
@@ -552,7 +629,7 @@ async def download_file(path: str):
 
 
 @app.get("/api/files")
-async def list_files(path: str):
+async def list_files(path: str, request: Request):
     """
     文件列表查询接口 (File Explorer)。
 
@@ -564,14 +641,15 @@ async def list_files(path: str):
     Args:
         path (str): 目标目录的绝对路径 (必须在 output 目录下)。
     """
-    print(f"[DEBUG] 请求文件列表: {path}")
 
     try:
         # 和下载接口保持同一条安全边界：前端只能查看 output 目录内部内容
         abs_path = Path(path).resolve()
         output_abs = output_dir.resolve()
 
-        if not abs_path.is_relative_to(output_abs):
+        if not _owns(abs_path, output_abs, request):
+            if VALID_TOKENS or accounts.enabled:
+                return JSONResponse({"error": "禁止访问"}, status_code=403)
             print(f"[ERROR] 拒绝访问: {abs_path} 不在 {output_abs} 目录下")
             return {"error": "拒绝访问: 只能访问输出目录下的文件"}
 
@@ -586,7 +664,7 @@ async def list_files(path: str):
     try:
         # 递归返回文件元数据，前端据此渲染文件列表并发起下载请求
         for file_path in abs_path.rglob("*"):
-            if file_path.is_file():
+            if file_path.is_file() and _owns(file_path.resolve(), output_abs, request):
                 stat = file_path.stat()
                 files.append(
                     {
@@ -636,11 +714,11 @@ def _kb_access_guard(request: Request) -> None:
 
 def _kb_write_guard() -> None:
     """KB 写端点权限红线：要求接口鉴权已启用，否则拒绝服务"""
-    if KB_UPLOAD_REQUIRE_AUTH and not AUTH_TOKEN:
+    if KB_UPLOAD_REQUIRE_AUTH and not (VALID_TOKENS or accounts.enabled):
         raise HTTPException(
             status_code=503,
             detail=(
-                "知识库写操作已禁用：请先配置 APP_AUTH_TOKEN 启用接口鉴权"
+                "知识库写操作已禁用：请先配置管理员令牌启用接口鉴权"
                 "（如确需本机免 token 调试，可设 KB_UPLOAD_REQUIRE_AUTH=0）"
             ),
         )
@@ -697,8 +775,7 @@ async def kb_categories(request: Request):
         counter[category] = counter.get(category, 0) + 1
     return {
         "categories": [
-            {"name": name, "docs": count}
-            for name, count in sorted(counter.items())
+            {"name": name, "docs": count} for name, count in sorted(counter.items())
         ]
     }
 
@@ -707,10 +784,11 @@ async def kb_categories(request: Request):
 async def kb_documents(request: Request):
     """已入库文档清单；indexed 标记该文档是否包含在最近一次索引中"""
     _kb_access_guard(request)
-    indexed_sources: set[str] = set()
+    indexed_sources: set[tuple[str, str]] = set()
     try:
-        _, chunks = local_kb.load_index()
-        indexed_sources = {c.source for c in chunks}
+        vectors, chunks = local_kb.load_index()
+        if vectors is not None:
+            indexed_sources = {(c.category, c.source) for c in chunks}
     except Exception:
         pass  # 索引缺失/过期时全部标记为未索引，不影响清单展示
 
@@ -723,10 +801,15 @@ async def kb_documents(request: Request):
                 "category": _kb_category_of(path),
                 "size": stat.st_size,
                 "mtime": stat.st_mtime,
-                "indexed": path.name in indexed_sources,
+                "indexed": (_kb_category_of(path), path.name) in indexed_sources,
             }
         )
-    return {"documents": docs}
+    return {
+        "documents": docs,
+        "write_enabled": bool(VALID_TOKENS or accounts.enabled)
+        or not KB_UPLOAD_REQUIRE_AUTH,
+        "max_file_bytes": KB_UPLOAD_MAX_SIZE,
+    }
 
 
 @app.post("/api/kb/documents")
@@ -739,7 +822,7 @@ async def kb_upload_documents(
     """
     上传文档到知识库（multipart）
 
-    全过校验才 os.replace 成正式文件，拒绝的文件不会污染知识库目录（"." 开头文件不参与索引）。
+    全过校验才 os.replace 成正式文件，拒绝的文件不参与索引。
     """
     _kb_access_guard(request)
     _kb_write_guard()
@@ -782,19 +865,22 @@ async def kb_upload_documents(
             continue
 
         # 先写临时文件（"." 开头，不参与指纹与索引），校验全过再转正
-        tmp_path = target_dir / f".tmp_{safe_name}"
+        tmp_path = target_dir / f".tmp_{uuid.uuid4().hex}{suffix}"
         try:
             size = await _save_uploaded_file(file, tmp_path, KB_UPLOAD_MAX_SIZE)
         except UploadError as exc:
             rejected.append({"name": safe_name, "reason": exc.message})
             continue
 
-        # 重复检测：同名同大小视为同一文档；overwrite=true 时直接覆盖。
-        # 同名不同大小默认放行（视为文档修订版）
-        if final_path.exists() and not overwrite and final_path.stat().st_size == size:
+        if final_path.exists() and not overwrite:
             tmp_path.unlink(missing_ok=True)
+            same_size = final_path.stat().st_size == size
+            label = "同名同大小" if same_size else "同名"
             rejected.append(
-                {"name": safe_name, "reason": "同名同大小的文档已存在（如需覆盖请勾选覆盖模式）"}
+                {
+                    "name": safe_name,
+                    "reason": f"{label}的文档已存在，如需替换请勾选覆盖。",
+                }
             )
             continue
 
@@ -868,8 +954,22 @@ async def websocket_endpoint(websocket: WebSocket, thread_id: str):
     鉴权（P0-3 / RBAC）：鉴权启用后，前端需在连接 URL 上携带 ?token=<token>，
     管理员与助理账号的 token 均可建立连接（任务事件流对两类账号都必需）。
     """
+    origin = websocket.headers.get("origin")
+    if origin and origin not in CORS_ALLOW_ORIGINS and "*" not in CORS_ALLOW_ORIGINS:
+        await websocket.close(code=1008, reason="来源未获授权")
+        return
     # 鉴权失败在握手阶段即拒绝，不进入事件循环
-    if VALID_TOKENS and websocket.query_params.get("token") not in VALID_TOKENS:
+    token = websocket.query_params.get("token", "")
+    if token not in VALID_TOKENS:
+        token = ""
+    protocols = websocket.scope.get("subprotocols", [])
+    if protocols and protocols[0].startswith("auth."):
+        try:
+            token = base64.urlsafe_b64decode(protocols[0][5:] + "===").decode()
+        except ValueError:
+            token = ""
+    resolved = await principal(token) if accounts.enabled or VALID_TOKENS else None
+    if (accounts.enabled or VALID_TOKENS) and not resolved:
         await websocket.close(code=1008, reason="未授权：token 缺失或错误")
         return
 
@@ -879,12 +979,25 @@ async def websocket_endpoint(websocket: WebSocket, thread_id: str):
         return
 
     # 连接建立后立即按 thread_id 注册，monitor 后续才能把事件定向推给当前页面
+    thread_id = (resolved[1] if resolved else "") + thread_id
     await manager.connect(websocket, thread_id)
 
     try:
         while True:
             # 前端通常发送 ping 心跳；服务端回复 pong，顺便维持连接活跃
-            data = await websocket.receive_text()
+            if resolved and resolved[2]:
+                try:
+                    data = await asyncio.wait_for(websocket.receive_text(), timeout=15)
+                except asyncio.TimeoutError:
+                    data = None
+                if await principal(token) != resolved:
+                    manager.disconnect(websocket, thread_id)
+                    await websocket.close(code=1008)
+                    return
+                if data is None:
+                    continue
+            else:
+                data = await websocket.receive_text()
             await websocket.send_json(
                 {"type": "pong", "message": f"服务端已收到: {data}"}
             )

@@ -181,7 +181,11 @@ class ConnectionManager:
 
     async def connect(self, websocket: WebSocket, thread_id: str) -> None:
         """接受 WebSocket 连接，并按 thread_id 保存"""
-        await websocket.accept()
+        protocols = websocket.scope.get("subprotocols", [])
+        if "deepsearch" in protocols:
+            await websocket.accept(subprotocol="deepsearch")
+        else:
+            await websocket.accept()
         self.active_connections[thread_id] = websocket
         print(f"Client connected: {thread_id}")
 

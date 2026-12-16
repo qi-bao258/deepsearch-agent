@@ -1,16 +1,16 @@
 import {
-  ApiOutlined,
+  MenuOutlined, DeleteOutlined, SearchOutlined, CompassOutlined,
   BookOutlined,
   BranchesOutlined,
   CheckCircleOutlined,
   LogoutOutlined,
-  MessageOutlined,
+
   PlusOutlined,
   QuestionCircleOutlined
 } from "@ant-design/icons";
-import { Alert, App as AntApp, Button, Drawer, Empty, Spin } from "antd";
+import { Alert, App as AntApp, Button, Drawer, Empty, Spin, Input, Popconfirm, Grid } from "antd";
 import { useEffect, useRef, useState } from "react";
-import type { MouseEvent as ReactMouseEvent } from "react";
+
 import { ChatComposer } from "./components/ChatComposer";
 import { ConversationThread } from "./components/ConversationThread";
 import type { ChatTurn } from "./components/ConversationThread";
@@ -18,15 +18,15 @@ import { HelpPanel } from "./components/HelpPanel";
 import { KnowledgeManager } from "./components/KnowledgeManager";
 import { LoginGate } from "./components/LoginGate";
 import type { LoginGateReason } from "./components/LoginGate";
-import { getAuthWhoami } from "./lib/api";
+import { Accounts } from "./components/Accounts";
+import { accountApi, getAuthWhoami } from "./lib/api";
 import {
   clearSession,
   getStoredToken,
-  hasManualSession,
   onSessionExpired,
   saveSession
 } from "./lib/auth";
-import { deleteSessionHistory, listSessionHistory } from "./lib/history";
+import { loadHistory, flushHistory, toggleFavorite, deleteSessionHistory, listSessionHistory } from "./lib/history";
 import type { SessionHistoryEntry } from "./lib/history";
 import { useDeepAgentSession } from "./hooks/useDeepAgentSession";
 import type { AccountRole, ConnectionState, UploadedItem } from "./types";
@@ -77,6 +77,10 @@ function createTurn(content: string): ChatTurn {
 
 export default function App() {
   const { message } = AntApp.useApp();
+  const restored = useRef(false);
+  const [menu, setMenu] = useState(false);
+  const [filter, setFilter] = useState("");
+  const mobile = !Grid.useBreakpoint().lg;
   const [query, setQuery] = useState("");
   const [stagedItems, setStagedItems] = useState<UploadedItem[]>([]);
   const [turns, setTurns] = useState<ChatTurn[]>([]);
@@ -84,11 +88,12 @@ export default function App() {
 
   // ---------------------------------------------------------------------------
   // 登录访问控制：checking（校验会话）→ authed（放行）/ guest（登录门遮蔽）
-  // 应用主体始终挂载，登录门是不透明覆盖层——登录成功后草稿、历史、
-  // 进行中任务等页面状态原样恢复，无需重建。
+  // 未认证时只渲染登录界面。
   // ---------------------------------------------------------------------------
   const [authState, setAuthState] = useState<"checking" | "authed" | "guest">("checking");
-  const [gateReason, setGateReason] = useState<LoginGateReason>("initial");
+  const [gateReason] = useState<LoginGateReason>(()=>sessionStorage.getItem("loginReason") as LoginGateReason || "initial");
+  const [account,setAccount]=useState<{id:number;username:string}>();
+  const [authEnabled, setAuthEnabled] = useState(false);
   const [role, setRole] = useState<AccountRole>("admin");
 
   const authed = authState === "authed";
@@ -103,11 +108,14 @@ export default function App() {
         if (cancelled) {
           return;
         }
+        setAuthEnabled(res.auth_enabled);
         setRole(res.role === "assistant" ? "assistant" : "admin");
-        // 免登录的默认凭据同样登记为会话，管理员更换 token 后 401 能触发登录门
-        if (!hasManualSession()) {
-          saveSession(getStoredToken(), res.role);
-        }
+        const token=getStoredToken();
+        await loadHistory(token,!!res.id);
+        if(cancelled) return;
+        await saveSession(token,res.role);
+        if(res.id && res.username) setAccount({id:res.id,username:res.username});
+        sessionStorage.removeItem("loginReason");
         setAuthState("authed");
       } catch {
         if (!cancelled) {
@@ -124,8 +132,10 @@ export default function App() {
   useEffect(
     () =>
       onSessionExpired(() => {
-        setGateReason("expired");
+        clearSession();
+        sessionStorage.setItem("loginReason","expired");
         setAuthState("guest");
+        window.location.reload();
       }),
     []
   );
@@ -133,33 +143,81 @@ export default function App() {
   /** 登录门提交：校验候选令牌 → 保存会话 → 恢复原页面 */
   async function handleLogin(candidate: string) {
     const res = await getAuthWhoami(candidate);
-    saveSession(candidate, res.role);
+    await loadHistory(candidate,!!res.id);
+    await saveSession(candidate, res.role);
+    sessionStorage.removeItem("loginReason");
+    setAccount(res.id && res.username?{id:res.id,username:res.username}:undefined);
+    setAuthEnabled(res.auth_enabled);
+    session.resetSession();
+    setTurns([]);
+    setStagedItems([]);
+    setQuery("");
     setRole(res.role === "assistant" ? "assistant" : "admin");
     setAuthState("authed");
   }
 
   /** 退出登录：立即撤销访问权限并重置会话，避免下一位使用者看到本机数据 */
-  function handleLogout() {
+  function signOut(){
     clearSession();
-    setGateReason("logged_out");
+    sessionStorage.setItem("loginReason","logged_out");
     setAuthState("guest");
-    session.resetSession();
-    setTurns([]);
-    setStagedItems([]);
-    setQuery("");
+    window.location.reload();
+  }
+
+  async function handleLogout(){
+    if(account){
+      try {
+        await flushHistory();
+        await accountApi("/auth/logout","POST");
+      } catch {
+        message.error("未能确认服务端退出，请检查连接后重试");
+        return;
+      }
+    }
+    signOut();
   }
 
   const [helpOpen, setHelpOpen] = useState(false);
   const [kbOpen, setKbOpen] = useState(false);
-  const [history, setHistory] = useState<SessionHistoryEntry[]>(() => listSessionHistory());
+  useEffect(() => {
+    if (!kbOpen && !helpOpen) return;
+    const onEscape = (event: KeyboardEvent) => {
+      if (event.key === "Escape" && !event.defaultPrevented &&
+          !document.querySelector(".ant-modal-wrap, .ant-select-open")) {
+        setKbOpen(false);
+        setHelpOpen(false);
+      }
+    };
+    window.addEventListener("keydown", onEscape);
+    return () => window.removeEventListener("keydown", onEscape);
+  }, [kbOpen, helpOpen]);
+  const [history, setHistory] = useState<SessionHistoryEntry[]>([]);
 
   useEffect(() => {
     setHistory(listSessionHistory());
-  }, [session.historyVersion]);
+  }, [session.historyVersion, authed]);
 
   /** 点击历史项：切回该会话，并把摘要恢复为一条已完成对话轮次 */
+  useEffect(() => {
+    if (!authed || restored.current) return;
+    restored.current = true;
+    const previous = listSessionHistory().find(e => e.threadId === session.threadId);
+    if (previous && previous.status !== "running") handleResume(previous);
+  }, [authed, session.threadId]);
+
+  const visibleHistory = history.filter(entry =>
+    entry.query.toLowerCase().includes(filter.trim().toLowerCase())
+  );
+  const busy = session.isRunning || session.isUploading || stagedItems.length > 0;
   function handleResume(entry: SessionHistoryEntry) {
-    session.resumeThread(entry.threadId, entry.sessionPath);
+    setMenu(false);
+    if (entry.threadId === session.threadId && turns.length) return;
+    if (busy) return;
+    setQuery("");
+    setStagedItems([]);
+    const preview = entry.resultPreview ||
+      (entry.status === "success" ? "历史会话，可继续追问" : statusLabel(entry.status));
+    session.resumeThread(entry.threadId, entry.sessionPath, preview);
     setTurns([
       {
         id: entry.threadId,
@@ -175,13 +233,6 @@ export default function App() {
     ]);
   }
 
-  function handleDeleteHistory(event: ReactMouseEvent, threadId: string) {
-    // 阻止冒泡：删除不应触发会话恢复
-    event.stopPropagation();
-    deleteSessionHistory(threadId);
-    setHistory(listSessionHistory());
-  }
-
   useEffect(() => {
     setTurns((previous) => {
       if (previous.length === 0) {
@@ -194,7 +245,7 @@ export default function App() {
         events: session.events,
         files: session.files,
         isRunning: session.isRunning,
-        result: session.result
+        result: session.result || (!session.isRunning ? latestTurn.result : "")
       };
 
       return [...previous.slice(0, -1), nextLatestTurn];
@@ -207,29 +258,36 @@ export default function App() {
       return;
     }
 
-    window.requestAnimationFrame(() => {
+    const frame = window.requestAnimationFrame(() => {
       streamNode.scrollTo({
-        top: streamNode.scrollHeight,
-        behavior: "smooth"
+        top: turns.length ? streamNode.scrollHeight : 0,
+        behavior: turns.length ? "smooth" : "instant"
       });
     });
+    return () => window.cancelAnimationFrame(frame);
   }, [turns]);
 
   async function handleSubmit() {
+    if (busy) return;
     const cleanQuery = query.trim();
     if (!cleanQuery) {
       message.warning("请输入研搜任务");
       return;
     }
 
+    if (session.connectionState !== "connected") {
+      message.warning("正在连接研搜服务，请稍后发送");
+      return;
+    }
     const nextTurn = createTurn(cleanQuery);
     setTurns((previous) => [...previous, nextTurn]);
     setQuery("");
 
     try {
       await session.submitTask(cleanQuery);
-      message.success("任务已启动，执行过程会显示在对话中");
+
     } catch (error) {
+      setQuery(cleanQuery);
       setTurns((previous) =>
         previous.map((turn) =>
           turn.id === nextTurn.id
@@ -265,6 +323,9 @@ export default function App() {
   }
 
   function handleNewSession() {
+    if (busy) return;
+    setMenu(false);
+    setFilter("");
     session.resetSession();
     setTurns([]);
     setQuery("");
@@ -283,69 +344,59 @@ export default function App() {
     );
   }
 
-  return (
-    <div className="chat-app-shell min-h-dvh">
-      <aside className="chat-sidebar" aria-label="会话信息">
+  if (!authed) return <LoginGate reason={gateReason} onLogin={handleLogin} />;
+  const sidebar = (
+      <aside className="chat-sidebar studio-sidebar" aria-label="会话信息">
         <div className="sidebar-brand">
-          <span className="panel-kicker">DEEPSEARCH</span>
-          <h1>深度研搜</h1>
-          <p>对话式多智能体研究台</p>
+          <h1><CompassOutlined /> 深度研搜</h1>
         </div>
 
-        <Button className="new-chat-button" block onClick={handleNewSession}>
+        <Button className="new-chat-button" disabled={busy} icon={<PlusOutlined />} block onClick={handleNewSession}>
           新建研搜
         </Button>
 
         {/* 知识库管理入口：仅管理员可见（助理账号后端亦 403 拦截） */}
         {role === "admin" ? (
-          <Button className="kb-entry-button" block icon={<BookOutlined aria-hidden />} onClick={() => setKbOpen(true)}>
+          <Button className="kb-entry-button" block icon={<BookOutlined aria-hidden />} onClick={() => { setMenu(false); setKbOpen(true); }}>
             知识库管理
           </Button>
         ) : null}
 
-        <div className={`sidebar-status ${online ? "sidebar-status--online" : "sidebar-status--warn"}`}>
-          <ApiOutlined aria-hidden />
-          <span>连接状态</span>
-          <strong>{connectionLabel(session.connectionState)}</strong>
-        </div>
-
         <div className="sidebar-section sidebar-history">
           <span className="sidebar-label">历史会话</span>
-          {history.length === 0 ? (
+          <Input allowClear prefix={<SearchOutlined />} placeholder="搜索历史问题" aria-label="搜索历史问题" value={filter} onChange={e=>setFilter(e.target.value)} />
+          {visibleHistory.length === 0 ? (
             <div className="session-history-empty">
-              <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无会话记录" />
+              <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description={filter ? "没有匹配的会话" : "提交问题后，历史会话会显示在这里"} />
             </div>
           ) : (
             <ul className="session-history-list">
-              {history.map((entry) => {
+              {visibleHistory.map((entry) => {
                 const active = entry.threadId === session.threadId;
                 return (
-                  <li key={entry.threadId}>
+                  <li key={entry.threadId} className="history-row">
+                    <button className="star" aria-label={entry.favorite ? "取消收藏" : "收藏"} onClick={() => {
+                      toggleFavorite(entry.threadId);
+                      setHistory(listSessionHistory());
+                    }}>{entry.favorite ? "★" : "☆"}</button>
                     <button
                       type="button"
                       className={`session-history-item ${active ? "session-history-item--active" : ""}`}
-                      title={entry.query}
+                      disabled={busy} title={entry.query}
                       onClick={() => handleResume(entry)}
                     >
-                      <span className="session-history-icon">
-                        <MessageOutlined aria-hidden />
-                      </span>
+
                       <span className="session-history-body">
                         <span className="session-history-title">{entry.query || "（未记录提问）"}</span>
                         <span className={`session-history-meta session-history-meta--${entry.status}`}>
                           {formatHistoryTime(entry.updatedAt)} · {statusLabel(entry.status)}
                         </span>
                       </span>
-                      <span
-                        role="button"
-                        tabIndex={-1}
-                        className="session-history-delete"
-                        title="删除该记录"
-                        onClick={(event) => handleDeleteHistory(event, entry.threadId)}
-                      >
-                        ×
-                      </span>
                     </button>
+                    <Popconfirm title="删除这条本地历史？" okText="删除" cancelText="取消"
+                      onConfirm={() => {deleteSessionHistory(entry.threadId); setHistory(listSessionHistory());}}>
+                      <button disabled={active && busy} aria-label="删除历史" className="session-history-delete"><DeleteOutlined /></button>
+                    </Popconfirm>
                   </li>
                 );
               })}
@@ -354,38 +405,41 @@ export default function App() {
         </div>
 
         {/* 退出登录：立即撤销访问权限并回到登录门 */}
-        <Button className="logout-button" block icon={<LogoutOutlined aria-hidden />} onClick={handleLogout}>
+        {account && <Accounts {...account} role={role} signOut={signOut}/>}
+        {authEnabled ? <Button className="logout-button" block icon={<LogoutOutlined aria-hidden />} onClick={handleLogout}>
           退出登录
-        </Button>
+        </Button> : <div className="local-mode">本地工作空间 · 未启用登录</div>}
       </aside>
+  );
+  return (
+    <div className="chat-app-shell min-h-dvh">
+      {mobile ? <Drawer title="工作空间" placement="left" width="min(310px, 92vw)" open={menu} onClose={()=>setMenu(false)} styles={{body:{padding:0}}}>{sidebar}</Drawer> : sidebar}
+
 
       <main className="chat-main">
         <header className="chat-topbar">
-          <div>
-            <span className="panel-kicker">CHAT WORKSPACE</span>
-            <h2>深度研搜对话</h2>
+          <div className="workspace-title">
+            {mobile && <Button type="text" aria-label="打开侧栏" onClick={()=>setMenu(true)} icon={<MenuOutlined />} />}
+            <h2>{mobile ? "深度研搜" : "研究工作台"}</h2>
           </div>
           <div className="chat-topbar-actions">
-            {/* ≤980px 断点下侧栏隐藏，此处是唯一的新建会话入口（桌面端由侧栏「新建研搜」承担） */}
-            <Button
-              aria-label="新建会话"
-              className="topbar-new-session"
+            {mobile && <Button
+              aria-label="新建会话" title="新建会话"
+              className="topbar-new-session" disabled={busy}
               icon={<PlusOutlined aria-hidden />}
               onClick={handleNewSession}
-            >
-              新建会话
-            </Button>
+            />}
             <Button
-              aria-label="使用说明"
+              aria-label="使用说明" title="使用说明"
               className="topbar-help-button"
               icon={<QuestionCircleOutlined aria-hidden />}
               onClick={() => setHelpOpen(true)}
             >
-              使用说明
+              {mobile ? null : "使用说明"}
             </Button>
             <div className={`run-indicator ${session.isRunning ? "run-indicator--live" : ""}`}>
-              {session.isRunning ? <BranchesOutlined aria-hidden /> : <CheckCircleOutlined aria-hidden />}
-              {session.isRunning ? "研搜中" : "待命"}
+              {session.isRunning ? <BranchesOutlined aria-hidden /> : online ? <CheckCircleOutlined aria-hidden /> : <Spin size="small" />}
+              {!online ? connectionLabel(session.connectionState) : session.isRunning ? "研搜中" : "已连接"}
             </div>
           </div>
         </header>
@@ -400,10 +454,14 @@ export default function App() {
         ) : null}
 
         <section className="chat-stream-panel" ref={streamRef}>
-          <ConversationThread turns={turns} />
+          <ConversationThread turns={turns} allowKnowledge={role === "admin"} onPrompt={text => {
+            setQuery(text);
+            document.querySelector<HTMLTextAreaElement>(".composer-shell textarea")?.focus();
+          }} />
         </section>
 
         <ChatComposer
+          connected={online}
           isCancelling={session.isCancelling}
           isRunning={session.isRunning}
           isUploading={session.isUploading}
@@ -418,14 +476,17 @@ export default function App() {
         />
       </main>
 
-      <HelpPanel onClose={() => setHelpOpen(false)} open={helpOpen} />
+      <HelpPanel open={helpOpen} onClose={() => setHelpOpen(false)}
+        canManage={role === "admin"} onManage={() => { setHelpOpen(false); setKbOpen(true); }}
+        canInsert={!busy && !query.trim()}
+        onInsert={text => {
+          setQuery(text);
+          setHelpOpen(false);
+          document.querySelector<HTMLTextAreaElement>(".composer-shell textarea")?.focus();
+        }} />
 
-      <KnowledgeManager onClose={() => setKbOpen(false)} open={kbOpen} />
+      <KnowledgeManager authEnabled={authEnabled} onClose={() => setKbOpen(false)} open={kbOpen} />
 
-      {/* 登录门：guest 时全屏遮蔽（首次访问 / 登录失效 / 已退出三种提示） */}
-      {authState === "guest" ? (
-        <LoginGate open reason={gateReason} onLogin={handleLogin} />
-      ) : null}
     </div>
   );
 }

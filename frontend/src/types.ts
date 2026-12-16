@@ -87,6 +87,8 @@ export interface KbDocument {
 }
 
 export interface KbDocumentsResponse {
+  write_enabled?: boolean;
+  max_file_bytes?: number;
   documents: KbDocument[];
 }
 
@@ -127,4 +129,6 @@ export type AccountRole = "admin" | "assistant";
 export interface AuthWhoamiResponse {
   role: AccountRole | string;
   auth_enabled: boolean;
+  id?: number;
+  username?: string;
 }

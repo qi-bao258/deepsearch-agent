@@ -25,15 +25,18 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import re
 import threading
 import time
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 from typing import Iterable, Optional
 
 import numpy as np
+import requests
 from dotenv import find_dotenv, load_dotenv
 
 # 与其他工具模块保持一致：从当前目录向上查找 .env，保证脚本与 Web 服务都能拿到配置
@@ -102,9 +105,11 @@ SUPPORTED_SUFFIXES = {".pdf", ".docx", ".xlsx", ".md", ".txt", ".csv"}
 # 单个知识库最多参与检索的片段数上限，防止一次性塞爆模型上下文
 MAX_TOP_K = 20
 
+
 # 混合检索开关：KB_HYBRID=0 时退回纯向量（故障回退用），默认启用
 def hybrid_enabled() -> bool:
     return os.getenv("KB_HYBRID", "1").strip().lower() not in {"0", "false"}
+
 
 # 每路召回的候选池大小：融合与合并都在池上进行，太小会漏掉 BM25 深位命中
 CANDIDATE_POOL = 24
@@ -119,7 +124,6 @@ _STOPWORDS = {
     "和",
     "是",
     "在",
-    "了",
     "有",
     "与",
     "对",
@@ -178,6 +182,67 @@ def _read_pdf(path: Path) -> list[tuple[int, str]]:
         if text.strip():
             pages.append((index, text))
     return pages
+
+
+@lru_cache(maxsize=8)
+def _page_texts(path: Path, mtime: int, size: int):
+    return [(number, "".join(text.split())) for number, text in _read_pdf(path)]
+
+
+def cited_text(chunk: Chunk) -> str:
+    """Locate evidence on physical PDF pages, independent of batch start metadata."""
+    if not chunk.source.lower().endswith(".pdf"):
+        return chunk.text
+    unknown = "【PDF 页码未核实】" + chunk.text
+    folder = KB_ROOT if chunk.category == "未分类" else KB_ROOT / chunk.category
+    try:
+        path = (folder / chunk.source).resolve()
+        if not path.is_relative_to(KB_ROOT.resolve()):
+            return unknown
+        stat = path.stat()
+        pages = _page_texts(path, stat.st_mtime_ns, stat.st_size)
+    except Exception:
+        return unknown
+    positions = [i for i, c in enumerate(chunk.text) if not c.isspace()]
+    text = "".join(chunk.text[i] for i in positions)
+    positions.append(len(chunk.text))
+    blocks = []
+    cursor = 0
+    width = 18
+    for pos in range(0, len(text) - width + 1, width):
+        if pos < cursor:
+            continue
+        anchor = text[pos : pos + width]
+        matches = [(n, raw) for n, raw in pages if anchor in raw]
+        if len(matches) != 1:
+            continue
+        number, raw = matches[0]
+        offset = raw.index(anchor) - pos
+        start, end = pos, pos + width
+        while (
+            start > cursor
+            and start + offset > 0
+            and text[start - 1] == raw[start + offset - 1]
+        ):
+            start -= 1
+        while (
+            end < len(text)
+            and end + offset < len(raw)
+            and text[end] == raw[end + offset]
+        ):
+            end += 1
+        if start > cursor:
+            blocks.append(
+                "【未定位】" + chunk.text[positions[cursor] : positions[start]]
+            )
+        excerpt = chunk.text[positions[start] : positions[end]]
+        blocks.append(f"【PDF 第{number}页】" + excerpt)
+        cursor = end
+    if not blocks:
+        return unknown
+    if cursor < len(text):
+        blocks.append("【未定位】" + chunk.text[positions[cursor] :])
+    return "\n".join(blocks)
 
 
 def _read_docx(path: Path) -> list[tuple[int, str]]:
@@ -283,7 +348,11 @@ def split_text_recursive(text: str, size: int, level: int = 0) -> list[str]:
 
     if level >= len(SEPARATOR_LEVELS):
         # 字符兜底：硬切并保留与旧版一致的窗口逻辑
-        return [text[i : i + size].strip() for i in range(0, len(text), size) if text[i : i + size].strip()]
+        return [
+            text[i : i + size].strip()
+            for i in range(0, len(text), size)
+            if text[i : i + size].strip()
+        ]
 
     segments: list[str] = []
     for part in _split_keep_delims(text, SEPARATOR_LEVELS[level]):
@@ -342,7 +411,7 @@ def _append_sentence_overlap(chunks: list[str], size: int) -> list[str]:
     if len(chunks) <= 1:
         return chunks
     result = [chunks[0]]
-    for prev, cur in zip(chunks, chunks[1:]):
+    for prev, cur in zip(chunks, chunks[1:], strict=False):
         # 从前块尾部收集完整句，直到用完预算
         pieces: list[str] = []
         budget = OVERLAP_CHARS
@@ -353,7 +422,10 @@ def _append_sentence_overlap(chunks: list[str], size: int) -> list[str]:
             pieces.insert(0, sentence)
             budget -= len(sentence)
         overlap = "".join(pieces).strip()
-        if overlap and len(overlap) + len(cur) <= size * MERGE_TOLERANCE + OVERLAP_CHARS:
+        if (
+            overlap
+            and len(overlap) + len(cur) <= size * MERGE_TOLERANCE + OVERLAP_CHARS
+        ):
             result.append(f"{overlap}{cur}")
         else:
             result.append(cur)
@@ -495,7 +567,15 @@ def build_chunks() -> list[Chunk]:
         pending_page: int | None = None
         pending_heading = ""
 
-        def _emit(buffer_text: str, page_no: int, heading: str) -> str:
+        def _emit(
+            buffer_text: str,
+            page_no: int,
+            heading: str,
+            *,
+            path=path,
+            category=category,
+            chunk_size=chunk_size,
+        ) -> str:
             """
             切分并发出 buffer 内容，返回回吐的残余
 
@@ -554,9 +634,7 @@ def build_chunks() -> list[Chunk]:
 
         # 文档尾部残余
         if raw_buffer.strip():
-            reflowed = (
-                reflow_pdf_lines(raw_buffer) if suffix == ".pdf" else raw_buffer
-            )
+            reflowed = reflow_pdf_lines(raw_buffer) if suffix == ".pdf" else raw_buffer
             _emit(reflowed, pending_page or 0, pending_heading)
     if dropped:
         print(f"[LocalKB] 已丢弃 {dropped} 个无法合并的碎块（< {MIN_CHUNK_CHARS} 字）")
@@ -566,7 +644,10 @@ def build_chunks() -> list[Chunk]:
         last_chunk = chunks[-1]
         suffix = prev.source.rsplit(".", 1)[-1].lower()
         size_limit = DOC_TYPE_PARAMS.get(f".{suffix}", DEFAULT_CHUNK_SIZE)
-        if prev.source == last_chunk.source and len(prev.text) + len(last_chunk.text) <= size_limit * MERGE_TOLERANCE:
+        if (
+            prev.source == last_chunk.source
+            and len(prev.text) + len(last_chunk.text) <= size_limit * MERGE_TOLERANCE
+        ):
             prev.text += last_chunk.text
             chunks.pop()
     return chunks
@@ -608,7 +689,6 @@ class EmbeddingClient:
 
     def embed(self, texts: Iterable[str]) -> np.ndarray:
         """批量嵌入，返回 float32 矩阵，形状为 [文本数, 维度]"""
-        import requests
 
         self.validate()
         items = list(texts)
@@ -634,6 +714,10 @@ class EmbeddingClient:
             payload = response.json()
             # 接口按 index 返回，正常与输入顺序一致；显式排序可防止服务端乱序
             rows = sorted(payload["data"], key=lambda x: x.get("index", 0))
+            if [r.get("index", i) for i, r in enumerate(rows)] != list(
+                range(len(batch))
+            ):
+                raise ValueError("Embedding 返回条目缺失或重复")
             vectors.extend([row["embedding"] for row in rows])
 
         matrix = np.asarray(vectors, dtype="float32")
@@ -654,20 +738,26 @@ def l2_normalize(matrix: np.ndarray) -> np.ndarray:
 # ---------------------------------------------------------------------------
 
 
-def _fingerprint() -> str:
+def _fingerprint(*, legacy_windows: bool = False) -> str:
     """对知识库目录做指纹，文档增删改后指纹变化即触发重建"""
     digest = hashlib.sha256()
     if not KB_ROOT.exists():
         return digest.hexdigest()
-    for path in sorted(KB_ROOT.rglob("*")):
+
+    def order(path):
+        value = path.relative_to(KB_ROOT).parts
+        return tuple(part.lower() for part in value) if legacy_windows else value
+
+    for path in sorted(KB_ROOT.rglob("*"), key=order):
         if not path.is_file() or path.suffix.lower() not in SUPPORTED_SUFFIXES:
             continue
         if INDEX_DIR in path.parents or path.name.startswith("."):
             continue
         stat = path.stat()
-        digest.update(
-            f"{path.relative_to(KB_ROOT)}|{stat.st_size}|{int(stat.st_mtime)}".encode()
-        )
+        name = path.relative_to(KB_ROOT).as_posix()
+        if legacy_windows:
+            name = name.replace("/", chr(92))
+        digest.update(f"{name}|{stat.st_size}|{int(stat.st_mtime)}".encode())
     return digest.hexdigest()
 
 
@@ -688,13 +778,29 @@ def index_exists() -> bool:
     except Exception:
         return False
     fingerprint_ok = meta.get("fingerprint") == _fingerprint()
+    if not fingerprint_ok:
+        fingerprint_ok = meta.get("fingerprint") == _fingerprint(legacy_windows=True)
     model_ok = meta.get("model") == os.getenv("EMBEDDING_MODEL")
     return fingerprint_ok and model_ok
 
 
-def load_index() -> tuple[np.ndarray, list[Chunk]]:
+_fallback: tuple[str, float, list[Chunk]] | None = None
+
+
+def keyword_snapshot() -> list[Chunk] | None:
+    """Briefly reuse parsed documents after a failed embedding request."""
+    cached = _fallback
+    if cached and hybrid_enabled() and time.monotonic() < cached[1]:
+        if cached[0] == _fingerprint():
+            return cached[2]
+    return None
+
+
+def load_index() -> tuple[np.ndarray | None, list[Chunk]]:
     """读取已落盘索引；不存在或已过期时抛错，由调用方决定是否重建"""
     if not index_exists():
+        if snapshot := keyword_snapshot():
+            return None, snapshot
         raise FileNotFoundError("知识库索引不存在或已过期，请先执行 rebuild_index()")
     meta = json.loads(_meta_path().read_text(encoding="utf-8"))
     vectors = np.load(_vectors_path())
@@ -797,6 +903,7 @@ def _do_rebuild(progress: Optional[callable] = None) -> dict:
     指纹在解析前采集：重建期间新上传的文档不参与本次构建，但会让落盘
     指纹过期，下次检索时 _ensure_index 自动再触发（自愈）。
     """
+    global _fallback
     started = time.time()
     _rebuild_state.update(
         status="building",
@@ -825,7 +932,12 @@ def _do_rebuild(progress: Optional[callable] = None) -> dict:
         vectors_list: list[np.ndarray] = []
         total_steps = (len(texts) + batch - 1) // batch
         for step, start in enumerate(range(0, len(texts), batch), start=1):
-            vectors_list.append(client.embed(texts[start : start + batch]))
+            try:
+                vectors_list.append(client.embed(texts[start : start + batch]))
+            except requests.RequestException:
+                if hybrid_enabled():
+                    _fallback = (fingerprint, time.monotonic() + 300, chunks)
+                raise
             if progress:
                 progress(step, total_steps)
             if total_steps:
@@ -864,15 +976,9 @@ def _do_rebuild(progress: Optional[callable] = None) -> dict:
             np.save(fh, vectors)
         meta_tmp.write_text(meta_text, encoding="utf-8")
 
-        # 旧 BM25 缓存基于过期指纹，先删除，下次检索惰性重建
-        for stale in (_bm25_path(), _bm25_meta_path()):
-            try:
-                stale.unlink(missing_ok=True)
-            except OSError:
-                pass
-
         os.replace(vectors_tmp, _vectors_path())
         os.replace(meta_tmp, _meta_path())
+        _fallback = None
 
         sources = {c.source for c in chunks}
         elapsed = round(time.time() - started, 2)
@@ -899,7 +1005,11 @@ def _do_rebuild(progress: Optional[callable] = None) -> dict:
         _rebuild_state.update(
             status="failed",
             stage="",
-            last_error=str(exc)[:500],
+            last_error=(
+                f"embedding: {type(exc).__name__}"
+                if isinstance(exc, requests.RequestException)
+                else str(exc)[:500]
+            ),
             finished_at=time.time(),
         )
         raise
@@ -944,14 +1054,6 @@ def tokenize(text: str) -> list[str]:
     return [t for t in tokens if t.strip() and t not in _STOPWORDS]
 
 
-def _bm25_meta_path() -> Path:
-    return INDEX_DIR / "bm25_meta.json"
-
-
-def _bm25_path() -> Path:
-    return INDEX_DIR / "bm25.pkl"
-
-
 def build_bm25(token_lists: list[list[str]]) -> object:
     """由分词结果构建 BM25 索引；rank_bm25 缺失时返回 None（退回纯向量）"""
     try:
@@ -966,40 +1068,14 @@ def build_bm25(token_lists: list[list[str]]) -> object:
     return BM25Okapi(token_lists)
 
 
+@lru_cache(maxsize=1)
+def _cached_bm25(texts: tuple[str, ...]) -> object | None:
+    """Only reuse identical, ordered corpora. No executable disk cache."""
+    return build_bm25([tokenize(text) for text in texts])
+
+
 def _load_or_build_bm25(chunks: list[Chunk]) -> object | None:
-    """
-    读取缓存的 BM25 索引；指纹与当前文档不一致时重建
-
-    缓存与向量索引一样落盘在 .kb_index 下，fingerprint 对齐后免重复分词。
-    """
-    fingerprint = _fingerprint()
-    if _bm25_path().exists() and _bm25_meta_path().exists():
-        try:
-            meta = json.loads(_bm25_meta_path().read_text(encoding="utf-8"))
-            if meta.get("fingerprint") == fingerprint:
-                import pickle
-
-                with _bm25_path().open("rb") as fh:
-                    return pickle.load(fh)
-        except Exception:
-            pass  # 缓存损坏时静默重建
-    token_lists = [tokenize(c.text) for c in chunks]
-    bm25 = build_bm25(token_lists)
-    if bm25 is None:
-        return None
-    try:
-        import pickle
-
-        INDEX_DIR.mkdir(parents=True, exist_ok=True)
-        with _bm25_path().open("wb") as fh:
-            pickle.dump(bm25, fh)
-        _bm25_meta_path().write_text(
-            json.dumps({"fingerprint": fingerprint}, ensure_ascii=False),
-            encoding="utf-8",
-        )
-    except Exception:
-        pass  # 缓存写失败不影响本次检索
-    return bm25
+    return _cached_bm25(tuple(c.text for c in chunks))
 
 
 def _ranked_indices(
@@ -1031,9 +1107,7 @@ def rrf_fuse(rankings: list[list[int]], k: int = RRF_K) -> list[tuple[float, int
     for ranking in rankings:
         for rank, idx in enumerate(ranking, start=1):
             fused[idx] = fused.get(idx, 0.0) + 1.0 / (k + rank)
-    return sorted(
-        ((score, idx) for idx, score in fused.items()), key=lambda x: -x[0]
-    )
+    return sorted(((score, idx) for idx, score in fused.items()), key=lambda x: -x[0])
 
 
 def merge_neighbors(
@@ -1050,7 +1124,7 @@ def merge_neighbors(
         return candidates
     merged: list[tuple[float, Chunk, int]] = []
     group: list[tuple[float, Chunk, int]] = [candidates[0]]
-    for prev, cur in zip(candidates, candidates[1:]):
+    for prev, cur in zip(candidates, candidates[1:], strict=False):
         prev_chunk = prev[1]
         cur_chunk = cur[1]
         adjacent = (
@@ -1129,8 +1203,23 @@ def search(
         return []
 
     # 向量通道：整矩阵一次点积，语义相似度
-    query_vec = EmbeddingClient().embed([question])[0]
-    vec_scores = vectors @ query_vec
+    question = question.strip()
+    if not question or (category and not any(c.category == category for c in chunks)):
+        return []
+    vec_scores = None
+    if vectors is not None:
+        try:
+            query_vec = EmbeddingClient().embed([question])[0]
+            vec_scores = vectors @ query_vec
+            if not np.isfinite(vec_scores).all():
+                raise ValueError("无效向量")
+        except (requests.RequestException, ValueError, KeyError, IndexError) as exc:
+            if not hybrid_enabled():
+                raise
+            logging.getLogger(__name__).warning(
+                "Embedding fallback: %s", type(exc).__name__
+            )
+            vec_scores = None
 
     rankings: list[list[int]] = []
     if hybrid_enabled():
@@ -1140,10 +1229,16 @@ def search(
             query_tokens = tokenize(question)
             if query_tokens:
                 bm_scores = np.asarray(bm25.get_scores(query_tokens), dtype="float32")
-                rankings.append(
-                    _ranked_indices(bm_scores, chunks, category, CANDIDATE_POOL)
-                )
-    rankings.append(_ranked_indices(vec_scores, chunks, category, CANDIDATE_POOL))
+                hits = _ranked_indices(bm_scores, chunks, category, CANDIDATE_POOL)
+                hits = [i for i in hits if bm_scores[i] > 0]
+                if hits:
+                    rankings.append(hits)
+    if vec_scores is not None:
+        rankings.append(_ranked_indices(vec_scores, chunks, category, CANDIDATE_POOL))
+    elif rankings:
+        vec_scores = bm_scores
+    else:
+        return []
 
     if len(rankings) == 2:
         fused = rrf_fuse(rankings)

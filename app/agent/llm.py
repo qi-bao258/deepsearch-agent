@@ -12,6 +12,7 @@
 
 import os
 from functools import lru_cache
+from urllib.parse import urlsplit
 
 from dotenv import find_dotenv, load_dotenv
 from langchain.chat_models import init_chat_model
@@ -24,22 +25,40 @@ LLM_TIMEOUT_SECONDS = float(os.getenv("LLM_TIMEOUT", "120"))
 LLM_MAX_RETRIES = int(os.getenv("LLM_MAX_RETRIES", "2"))
 
 
-@lru_cache(maxsize=1)
-def get_model():
+@lru_cache(maxsize=2)
+def get_model(tier: str = "standard"):
     """
     创建（并缓存）项目统一复用的模型对象。
 
-    :raises RuntimeError: LLM_QWEN_MAX 未配置时抛出可读错误，
+    :raises RuntimeError: 主模型未配置时抛出可读错误，
         由调用方决定是降级还是终止任务
     """
-    model_name = os.getenv("LLM_QWEN_MAX")
+    model_name = os.getenv("LLM_MODEL") or os.getenv("LLM_QWEN_MAX")
+    if tier == "fast":
+        model_name = os.getenv("LLM_FAST") or model_name
     if not model_name:
-        raise RuntimeError("缺少 LLM_QWEN_MAX 配置，无法创建大模型客户端")
+        raise RuntimeError("缺少 LLM_MODEL 配置，无法创建大模型客户端")
 
-    # 使用 OpenAI 兼容协议接入模型；具体模型名由 .env 中的 LLM_QWEN_MAX 控制
+    base_url = os.getenv("OPENAI_BASE_URL", "").strip().rstrip("/")
+    key = os.getenv("OPENAI_API_KEY", "").strip()
+    if not key or not base_url:
+        raise RuntimeError("请配置 OPENAI_BASE_URL 和 OPENAI_API_KEY")
+    options = {}
+    if urlsplit(base_url).hostname == "api.deepseek.com":
+        if (
+            key == os.getenv("EMBEDDING_API_KEY", "").strip()
+            and urlsplit(os.getenv("EMBEDDING_BASE_URL", "")).hostname
+            == "api.siliconflow.cn"
+        ):
+            raise RuntimeError("DeepSeek 与硅基流动必须分别使用各自的 API Key")
+        # ChatOpenAI cannot round-trip DeepSeek reasoning_content across tools.
+        options["extra_body"] = {"thinking": {"type": "disabled"}}
     return init_chat_model(
         model=model_name,
         model_provider="openai",
+        base_url=base_url,
+        api_key=key,
         timeout=LLM_TIMEOUT_SECONDS,
         max_retries=LLM_MAX_RETRIES,
+        **options,
     )

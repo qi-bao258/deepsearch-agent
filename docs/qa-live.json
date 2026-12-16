@@ -1,0 +1,191 @@
+{
+  "total": 20,
+  "top_k": 5,
+  "top5_hit_rate": 1.0,
+  "top1_hit_rate": 0.9,
+  "source_in_top5_rate": 1.0,
+  "mrr": 0.95,
+  "avg_latency_s": 2.81,
+  "rows": [
+    {
+      "id": "qa001",
+      "question": "《2026数字人电商直播白皮书》是由哪两家机构联合发布的？",
+      "hit": true,
+      "hit_rank": 1,
+      "top1": true,
+      "source_in_top5": true,
+      "latency_s": 3.28
+    },
+    {
+      "id": "qa002",
+      "question": "数字人直播间商家赋能引入的商家自有知识库包含哪些内容？",
+      "hit": true,
+      "hit_rank": 1,
+      "top1": true,
+      "source_in_top5": true,
+      "latency_s": 2.31
+    },
+    {
+      "id": "qa003",
+      "question": "京麦服务市场在数字人直播商家生态中承担什么角色？",
+      "hit": true,
+      "hit_rank": 2,
+      "top1": false,
+      "source_in_top5": true,
+      "latency_s": 2.21
+    },
+    {
+      "id": "qa004",
+      "question": "白皮书指出当前直播间与产品研发环节之间存在什么问题？",
+      "hit": true,
+      "hit_rank": 1,
+      "top1": true,
+      "source_in_top5": true,
+      "latency_s": 2.31
+    },
+    {
+      "id": "qa005",
+      "question": "2024年12月全球电商消费者最期待电商平台改善的服务是什么？",
+      "hit": true,
+      "hit_rank": 1,
+      "top1": true,
+      "source_in_top5": true,
+      "latency_s": 2.1
+    },
+    {
+      "id": "qa006",
+      "question": "可口可乐AI营销活动的最佳作品展示在哪些城市的数字广告牌上？",
+      "hit": true,
+      "hit_rank": 1,
+      "top1": true,
+      "source_in_top5": true,
+      "latency_s": 2.74
+    },
+    {
+      "id": "qa007",
+      "question": "亚马逊如何利用生成式人工智能处理药房的处方？",
+      "hit": true,
+      "hit_rank": 1,
+      "top1": true,
+      "source_in_top5": true,
+      "latency_s": 2.2
+    },
+    {
+      "id": "qa008",
+      "question": "使用人工智能做实时定价优化时需要考虑哪些定价因素？",
+      "hit": true,
+      "hit_rank": 1,
+      "top1": true,
+      "source_in_top5": true,
+      "latency_s": 2.12
+    },
+    {
+      "id": "qa009",
+      "question": "2026年1月中国人民银行增加支农支小再贷款额度多少亿元？",
+      "hit": true,
+      "hit_rank": 1,
+      "top1": true,
+      "source_in_top5": true,
+      "latency_s": 2.91
+    },
+    {
+      "id": "qa010",
+      "question": "2025年银行间外汇即期市场人民币对美元的交易量是多少？",
+      "hit": true,
+      "hit_rank": 1,
+      "top1": true,
+      "source_in_top5": true,
+      "latency_s": 4.4
+    },
+    {
+      "id": "qa011",
+      "question": "推动中长期资金入市工作的实施方案是由哪些部门联合印发的？",
+      "hit": true,
+      "hit_rank": 1,
+      "top1": true,
+      "source_in_top5": true,
+      "latency_s": 2.14
+    },
+    {
+      "id": "qa012",
+      "question": "报告中2025年全年国内生产总值GDP同比增长多少？",
+      "hit": true,
+      "hit_rank": 1,
+      "top1": true,
+      "source_in_top5": true,
+      "latency_s": 2.57
+    },
+    {
+      "id": "qa013",
+      "question": "贝莱德2026展望提到云计算支出规模最大的企业平均债务权益比是多少？",
+      "hit": true,
+      "hit_rank": 1,
+      "top1": true,
+      "source_in_top5": true,
+      "latency_s": 5.2
+    },
+    {
+      "id": "qa014",
+      "question": "到2030年数据中心的电力需求可能占美国当前电力需求的多大比例？",
+      "hit": true,
+      "hit_rank": 2,
+      "top1": false,
+      "source_in_top5": true,
+      "latency_s": 5.69
+    },
+    {
+      "id": "qa015",
+      "question": "贝莱德认为人工智能建设中机会集中的领域有哪些？",
+      "hit": true,
+      "hit_rank": 1,
+      "top1": true,
+      "source_in_top5": true,
+      "latency_s": 2.07
+    },
+    {
+      "id": "qa016",
+      "question": "贝莱德对新兴市场本币债券持什么观点？",
+      "hit": true,
+      "hit_rank": 1,
+      "top1": true,
+      "source_in_top5": true,
+      "latency_s": 2.29
+    },
+    {
+      "id": "qa017",
+      "question": "长江商学院投资者情绪调查计划回收的总有效样本是多少份？",
+      "hit": true,
+      "hit_rank": 1,
+      "top1": true,
+      "source_in_top5": true,
+      "latency_s": 2.8
+    },
+    {
+      "id": "qa018",
+      "question": "CKISS问卷调查委托了哪几家调研公司执行？",
+      "hit": true,
+      "hit_rank": 1,
+      "top1": true,
+      "source_in_top5": true,
+      "latency_s": 2.65
+    },
+    {
+      "id": "qa019",
+      "question": "1995年至2025年12月全部A股换手率的当前值是多少？",
+      "hit": true,
+      "hit_rank": 1,
+      "top1": true,
+      "source_in_top5": true,
+      "latency_s": 2.07
+    },
+    {
+      "id": "qa020",
+      "question": "沪深300指数换手率的当前值是多少？",
+      "hit": true,
+      "hit_rank": 1,
+      "top1": true,
+      "source_in_top5": true,
+      "latency_s": 2.06
+    }
+  ]
+}

@@ -154,8 +154,7 @@ def fake_index(monkeypatch):
     monkeypatch.setattr(
         local_kb.EmbeddingClient, "embed", lambda self, texts: np.asarray([query_vec])
     )
-    # BM25 缓存指向临时目录，避免污染真实索引
-    monkeypatch.setattr(local_kb, "_fingerprint", lambda: "fake-fingerprint")
+
     return chunks
 
 
@@ -187,10 +186,30 @@ class TestSearchHybrid:
 
     def test_category_filter_still_applies(self, fake_index, monkeypatch):
         """混合模式下 category 过滤与原行为一致"""
-        monkeypatch.setattr(
-            local_kb, "list_categories", lambda: {"测试": 4}
-        )
+        monkeypatch.setattr(local_kb, "list_categories", lambda: {"测试": 4})
         results = local_kb.search("贝莱德", top_k=5)
         assert results  # 全部 fake 片段同属"测试"分类，过滤后仍有结果
         for _, chunk in results:
             assert chunk.category == "测试"
+
+
+def test_keyword_only_when_embeddings_fail(fake_index, monkeypatch):
+
+    import requests
+
+    def unavailable(*args):
+        raise requests.Timeout()
+
+    monkeypatch.setenv("KB_HYBRID", "1")
+    monkeypatch.setattr(local_kb.EmbeddingClient, "embed", unavailable)
+    assert local_kb.search("全球最大资产管理公司")
+    assert not local_kb.search("zzunmatched99")
+
+
+def test_cache_bound_to_ordered_texts():
+    cache = local_kb._cached_bm25
+    cache.cache_clear()
+    first = cache(("alpha", "beta"))
+    assert first is not None
+    assert first is cache(("alpha", "beta"))
+    assert first is not cache(("beta", "alpha"))

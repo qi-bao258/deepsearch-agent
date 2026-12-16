@@ -22,12 +22,13 @@ import sys
 import time
 from pathlib import Path
 
+import yaml
+from dotenv import find_dotenv, load_dotenv
+
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-import yaml
-from dotenv import find_dotenv, load_dotenv
 
 load_dotenv(find_dotenv())
 
@@ -46,7 +47,9 @@ def run_case(case: dict, top_k: int) -> dict:
     """执行单条 QA 用例的检索与判定"""
     expect = case["expect"]
     t0 = time.perf_counter()
-    results = local_kb.search(case["question"], top_k=top_k, category=case.get("category"))
+    results = local_kb.search(
+        case["question"], top_k=top_k, category=case.get("category")
+    )
     elapsed = time.perf_counter() - t0
 
     hit_rank: int | None = None
@@ -79,7 +82,9 @@ def run_case(case: dict, top_k: int) -> dict:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="golden QA 检索命中率评测")
-    parser.add_argument("--top-k", type=int, default=None, help="检索深度，默认取 spec 的 top_k")
+    parser.add_argument(
+        "--top-k", type=int, default=None, help="检索深度，默认取 spec 的 top_k"
+    )
     args = parser.parse_args()
 
     spec = yaml.safe_load(QA_SPEC_PATH.read_text(encoding="utf-8"))
@@ -92,7 +97,10 @@ def main() -> int:
         rows.append(row)
         flag = "PASS" if row["hit"] else "MISS"
         rank_info = f"rank={row['hit_rank']}" if row["hit"] else "not in top-%d" % top_k
-        print(f"[{flag}] {row['id']}  {rank_info:<14} {row['latency_s']:>5.2f}s  {row['question']}")
+        print(
+            f"[{flag}] {row['id']}  {rank_info:<14} {row['latency_s']:>5.2f}s  "
+            f"{row['question']}"
+        )
 
     total = len(rows)
     top5_hits = sum(1 for r in rows if r["hit"])
@@ -117,10 +125,12 @@ def main() -> int:
     )
 
     print()
-    print(f"总计 {total} 条 | top-5 命中率 {summary['top5_hit_rate']:.1%} | "
-          f"top-1 命中率 {summary['top1_hit_rate']:.1%} | "
-          f"文档命中(不限关键词) {summary['source_in_top5_rate']:.1%} | "
-          f"MRR {summary['mrr']:.3f} | 平均耗时 {summary['avg_latency_s']:.2f}s")
+    print(
+        f"总计 {total} 条 | top-5 命中率 {summary['top5_hit_rate']:.1%} | "
+        f"top-1 命中率 {summary['top1_hit_rate']:.1%} | "
+        f"文档命中(不限关键词) {summary['source_in_top5_rate']:.1%} | "
+        f"MRR {summary['mrr']:.3f} | 平均耗时 {summary['avg_latency_s']:.2f}s"
+    )
     print(f"报告已写入 {REPORT_PATH}")
     return 0 if top5_hits == total else 1
 

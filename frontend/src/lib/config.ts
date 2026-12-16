@@ -27,5 +27,5 @@ export const API_BASE_URL = stripTrailingSlash(
 export const WS_BASE_URL = deriveWsBaseUrl(API_BASE_URL);
 
 // 与后端 APP_AUTH_TOKEN 配套的 Bearer Token：留空表示后端未启用鉴权。
-// 启用后 HTTP 请求带 Authorization 头，WebSocket 连接带 ?token= 查询参数。
+// 启用后 HTTP 请求带 Authorization 头，WebSocket 通过子协议传输凭据。
 export const API_TOKEN = (import.meta.env.VITE_API_TOKEN || "").trim();

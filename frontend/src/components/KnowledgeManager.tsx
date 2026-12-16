@@ -1,346 +1,292 @@
-import { BookOutlined, CheckCircleOutlined, CloudUploadOutlined, ReloadOutlined } from "@ant-design/icons";
 import {
-  Alert,
-  App as AntApp,
-  AutoComplete,
-  Button,
-  Checkbox,
-  Drawer,
-  Progress,
-  Space,
-  Tag,
-  Typography,
-  Upload
+  BookOutlined, CloseOutlined, CloudUploadOutlined, FileTextOutlined,
+  ReloadOutlined, SearchOutlined
+} from "@ant-design/icons";
+import {
+  Alert, AutoComplete, Button, Checkbox, Drawer, Input, Progress, Tag, Upload
 } from "antd";
-import type { UploadFile } from "antd";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
-  getKbRebuildStatus,
-  listKbCategories,
-  listKbDocuments,
-  triggerKbRebuild,
-  uploadKbDocuments
+  getKbRebuildStatus, listKbDocuments, triggerKbRebuild, uploadKbDocuments
 } from "../lib/api";
-import type { KbDocument, KbRebuildStatus, KbRejection } from "../types";
+import type { KbDocumentsResponse, KbRebuildStatus } from "../types";
 
 interface KnowledgeManagerProps {
+  authEnabled: boolean;
   open: boolean;
   onClose: () => void;
 }
 
-const SUPPORTED_ACCEPT = ".pdf,.docx,.xlsx,.md,.txt,.csv";
-const KB_UPLOAD_MAX_MB = 20;
-
-function formatSize(bytes: number): string {
-  if (bytes >= 1024 * 1024) {
-    return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
-  }
-  return `${Math.max(1, Math.round(bytes / 1024))} KB`;
-}
-
-function formatTime(mtime: number): string {
-  const date = new Date(mtime * 1000);
-  if (Number.isNaN(date.getTime())) {
-    return "";
-  }
-  return date.toLocaleString("zh-CN", {
-    month: "numeric",
-    day: "numeric",
-    hour: "2-digit",
-    minute: "2-digit"
-  });
-}
-
-const STAGE_LABELS: Record<string, string> = {
-  parsing: "解析文档",
-  embedding: "向量化",
-  saving: "写入索引"
+const formats = [".pdf", ".docx", ".xlsx", ".md", ".txt", ".csv"];
+const stages: Record<string, string> = {
+  parsing: "解析文档", embedding: "向量化", saving: "写入索引"
 };
 
-export function KnowledgeManager({ open, onClose }: KnowledgeManagerProps) {
-  const { message } = AntApp.useApp();
-  const [categoryOptions, setCategoryOptions] = useState<{ value: string }[]>([]);
+function formatSize(bytes: number) {
+  return bytes >= 1048576 ? `${(bytes / 1048576).toFixed(1)} MB` : `${Math.ceil(bytes / 1024)} KB`;
+}
+
+const dateFormat = new Intl.DateTimeFormat("zh-CN", {
+  year: "numeric", month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit"
+});
+
+function errorText(error: unknown) {
+  if ((error as { status?: number })?.status === 503) {
+    return "当前服务未开放知识库写入，请联系管理员检查鉴权配置。";
+  }
+  return error instanceof Error ? error.message : "请求失败，请稍后重试。";
+}
+
+export function KnowledgeManager({ open, onClose, authEnabled }: KnowledgeManagerProps) {
+  const [library, setLibrary] = useState<KbDocumentsResponse>();
+  const [loading, setLoading] = useState(false);
+  const [loadError, setLoadError] = useState("");
   const [category, setCategory] = useState("未分类");
   const [overwrite, setOverwrite] = useState(false);
-  const [stagedFiles, setStagedFiles] = useState<UploadFile[]>([]);
+  const [files, setFiles] = useState<File[]>([]);
+  const [warning, setWarning] = useState("");
+  const [feedback, setFeedback] = useState("");
   const [uploading, setUploading] = useState(false);
-  const [accepted, setAccepted] = useState<string[]>([]);
-  const [rejected, setRejected] = useState<KbRejection[]>([]);
-  const [documents, setDocuments] = useState<KbDocument[]>([]);
-  const [rebuild, setRebuild] = useState<KbRebuildStatus | null>(null);
-  const pollRef = useRef<number | null>(null);
+  const [starting, setStarting] = useState(false);
+  const [rebuild, setRebuild] = useState<KbRebuildStatus>();
+  const [blocked, setBlocked] = useState(false);
+  const [triggerError, setTriggerError] = useState("");
+  const [statusError, setStatusError] = useState("");
+  const [refresh, setRefresh] = useState(0);
+  const [search, setSearch] = useState("");
+  const generation = useRef(0);
 
-  /** 刷新文档清单与分类下拉 */
-  const refreshDocuments = useCallback(async () => {
+  const reload = useCallback(async () => {
+    const current = ++generation.current;
+    setLoading(true);
+    setLoadError("");
     try {
-      const [categories, docs] = await Promise.all([listKbCategories(), listKbDocuments()]);
-      setCategoryOptions(categories.categories.map((c) => ({ value: c.name })));
-      setDocuments(docs.documents);
-    } catch (error) {
-      message.error(error instanceof Error ? error.message : "知识库信息加载失败");
-    }
-  }, [message]);
-
-  /** building 期间每 2s 轮询一次重建状态，结束时刷新文档清单并停止轮询 */
-  const startPolling = useCallback(() => {
-    if (pollRef.current !== null) {
-      return;
-    }
-    pollRef.current = window.setInterval(async () => {
-      try {
-        const status = await getKbRebuildStatus();
-        setRebuild(status);
-        if (status.status !== "building") {
-          if (pollRef.current !== null) {
-            window.clearInterval(pollRef.current);
-            pollRef.current = null;
-          }
-          if (status.status === "success") {
-            message.success(`索引重建完成：${status.docs} 份文档 / ${status.chunks} 个片段`);
-          }
-          void refreshDocuments();
-        }
-      } catch {
-        // 单次轮询失败不打断周期，连续失败时用户可关闭抽屉重试
+      const result = await listKbDocuments();
+      if (current === generation.current) {
+        setLibrary(result);
+        if (result.write_enabled) setBlocked(false);
       }
-    }, 2000);
-  }, [message, refreshDocuments]);
-
-  const stopPolling = useCallback(() => {
-    if (pollRef.current !== null) {
-      window.clearInterval(pollRef.current);
-      pollRef.current = null;
+    } catch (error) {
+      if (current === generation.current) setLoadError(errorText(error));
+    } finally {
+      if (current === generation.current) setLoading(false);
     }
   }, []);
 
-  // 抽屉打开时加载初始状态；检测到 building 立即接上轮询
   useEffect(() => {
-    if (!open) {
-      stopPolling();
-      return;
-    }
-    setAccepted([]);
-    setRejected([]);
-    void refreshDocuments();
-    void getKbRebuildStatus()
-      .then((status) => {
-        setRebuild(status);
-        if (status.status === "building") {
-          startPolling();
+    if (!open) return;
+    setSearch("");
+    setTriggerError("");
+    setOverwrite(false);
+    void reload();
+    return () => { generation.current++; };
+  }, [open, reload]);
+
+  const building = rebuild?.status === "building";
+  useEffect(() => {
+    if (!open || starting) return;
+    let disposed = false;
+    let timer: number | undefined;
+    async function check() {
+      try {
+        const state = await getKbRebuildStatus();
+        if (disposed) return;
+        setStatusError("");
+        setRebuild(state);
+        if (state.status === "building") {
+          timer = window.setTimeout(check, 2000);
+        } else if (building) {
+          void reload();
         }
-      })
-      .catch(() => undefined);
-    return stopPolling;
-  }, [open, refreshDocuments, startPolling, stopPolling]);
-
-  // 组件卸载兜底清理
-  useEffect(() => stopPolling, [stopPolling]);
-
-  async function handleUpload() {
-    const rawFiles = stagedFiles
-      .map((item) => item.originFileObj)
-      .filter((f): f is NonNullable<typeof f> => Boolean(f));
-    if (rawFiles.length === 0) {
-      message.warning("请先选择要入库的文档");
-      return;
+      } catch {
+        if (!disposed) setStatusError("暂时无法获取索引状态，请刷新重试。");
+      }
     }
+    timer = window.setTimeout(check, building ? 2000 : 0);
+    return () => {
+      disposed = true;
+      window.clearTimeout(timer);
+    };
+  }, [open, starting, building, refresh, reload]);
+
+  const docs = library?.documents ?? [];
+  const categories = Array.from(new Set(["未分类", ...docs.map(doc => doc.category)]));
+  const visible = docs.filter(doc =>
+    `${doc.category}/${doc.name}`.toLowerCase().includes(search.trim().toLowerCase())
+  );
+  const pending = docs.filter(doc => !doc.indexed).length;
+  const limit = library?.max_file_bytes ?? 20 * 1048576;
+  const readOnly = library?.write_enabled === false || blocked;
+  const busy = uploading || starting || building;
+  const validCategory = /^[\p{L}\p{N}_-]{1,40}$/u.test(category.trim());
+
+  function selectFiles(batch: File[]) {
+    const next = [...files];
+    const errors = new Set<string>();
+    for (const file of batch) {
+      if (!formats.some(ext => file.name.toLowerCase().endsWith(ext))) errors.add("含不支持的格式");
+      else if (!file.size) errors.add("含空文件");
+      else if (file.size > limit) errors.add("有文件超出大小限制");
+      else if (next.some(f => f.name === file.name)) errors.add("已跳过重复文件名");
+      else if (next.length >= 10) errors.add("每批最多 10 份，超出部分未添加");
+      else next.push(file);
+    }
+    setFiles(next);
+    setWarning([...errors].join("。"));
+    setFeedback("");
+    setOverwrite(false);
+  }
+
+  async function upload() {
+    if (busy || !files.length || !validCategory || readOnly) return;
     const name = category.trim();
-    if (!name) {
-      message.warning("请填写知识库分类");
+    if (!overwrite && files.some(file => docs.some(doc => doc.category === name && doc.name === file.name))) {
+      setWarning("该分类已有同名文档，请重命名或确认覆盖。");
       return;
     }
     setUploading(true);
+    setWarning("");
+    setFeedback("");
     try {
-      const response = await uploadKbDocuments(rawFiles, name, overwrite);
-      setAccepted(response.accepted);
-      setRejected(response.rejected);
-      setStagedFiles([]);
-      if (response.accepted.length > 0) {
-        message.success(`${response.accepted.length} 个文档已入库，建议立即重建索引`);
+      const result = await uploadKbDocuments(files, name, overwrite);
+      setFiles(files.filter(f => !result.accepted.includes(f.name)));
+      setOverwrite(false);
+      if (result.accepted.length) {
+        setFeedback(`已入库 ${result.accepted.length} 份文档，请重建索引。`);
+        await reload();
       }
-      await refreshDocuments();
+      setWarning(result.rejected.map(item => `${item.name}：${item.reason}`).join("\n"));
     } catch (error) {
-      message.error(error instanceof Error ? error.message : "上传失败");
+      if ((error as {status?: number})?.status === 503) setBlocked(true);
+      setWarning(errorText(error));
     } finally {
       setUploading(false);
     }
   }
 
-  async function handleRebuild() {
+  async function rebuildIndex() {
+    if (busy || readOnly) return;
+    setTriggerError("");
+    setStarting(true);
+    setStatusError("");
     try {
       await triggerKbRebuild();
-      setRebuild((previous) =>
-        previous
-          ? { ...previous, status: "building", progress: 0, stage: "parsing", last_error: "" }
-          : {
-              status: "building",
-              progress: 0,
-              stage: "parsing",
-              docs: 0,
-              chunks: 0,
-              last_error: "",
-              started_at: Date.now() / 1000,
-              finished_at: 0
-            }
-      );
-      startPolling();
+      setFeedback("");
+      setRebuild({ status:"building", stage:"parsing", progress:0, docs:0, chunks:0,
+        last_error:"", started_at:Date.now()/1000, finished_at:0 });
     } catch (error) {
-      message.error(error instanceof Error ? error.message : "重建触发失败");
+      if ((error as {status?: number})?.status === 503) setBlocked(true);
+      setTriggerError(errorText(error));
+      if ((error as {status?: number})?.status === 409) setRefresh(n => n + 1);
+    } finally {
+      setStarting(false);
     }
   }
 
-  const building = rebuild?.status === "building";
+  const status = building
+    ? `${stages[rebuild.stage] || "正在重建"} · ${rebuild.progress}%`
+    : pending ? `${pending} 份待重建` : docs.length ? "全部已索引" : "暂无资料";
 
   return (
-    <Drawer
-      className="kb-drawer"
-      title={
-        <Space>
-          <BookOutlined aria-hidden />
-          知识库管理
-        </Space>
-      }
-      width={560}
-      open={open}
-      onClose={onClose}
-      destroyOnClose
-    >
-      <Typography.Paragraph type="secondary" className="kb-hint">
-        上传的文档会先做格式、大小与解析预检，入库后需要重建索引才能被研搜助手检索到。
-      </Typography.Paragraph>
+    <Drawer className="kb-drawer" title={<><BookOutlined /> 知识库管理</>}
+      width="min(100vw, 580px)" open={open} onClose={onClose} destroyOnHidden>
+      <div className="kb-panel">
+        {library && library.write_enabled === undefined && !authEnabled && !readOnly &&
+          <Alert type="info" showIcon message="当前未启用登录，服务默认限制入库与重建。已有资料可正常检索。" />}
+        {readOnly && <Alert type="info" showIcon message="当前仅可查看文档，上传和重建需要管理员开启写入权限。" />}
+        <section className="kb-section">
+          <h3>上传文档</h3>
+          <Upload.Dragger className="kb-uploader" accept={formats.join(",")} multiple
+            disabled={busy || readOnly} showUploadList={false}
+            beforeUpload={(file, batch) => {
+              if (file.uid === batch[0].uid) selectFiles(batch);
+              return Upload.LIST_IGNORE;
+            }}>
+            <CloudUploadOutlined className="kb-cloud" />
+            <strong>点击选择或拖入文档</strong>
+            <small>PDF、DOCX、XLSX、MD、TXT、CSV · 每份 ≤ {formatSize(limit)}</small>
+          </Upload.Dragger>
+          {files.length > 0 && <div className="kb-queue">
+            <div className="kb-row">
+              <strong>待入库 {files.length} / 10</strong>
+              <Button type="link" size="small" disabled={uploading}
+                onClick={() => { setFiles([]); setWarning(""); setOverwrite(false); }}>清空</Button>
+            </div>
+            <ul aria-label="待入库文件">
+              {files.map(file => <li key={file.name}>
+                <span>{file.name}</span><small>{formatSize(file.size)}</small>
+                <Button type="text" size="small" aria-label={`移除 ${file.name}`} icon={<CloseOutlined />}
+                  disabled={uploading} onClick={() => {
+                    setFiles(files.filter(f => f !== file)); setWarning(""); setOverwrite(false);
+                  }} />
+              </li>)}
+            </ul>
+          </div>}
+          <div className="kb-upload-options">
+            <label htmlFor="kb-category">文档分类</label>
+            <AutoComplete id="kb-category" aria-label="文档分类" value={category} allowClear
+              disabled={busy || readOnly} status={validCategory ? undefined : "error"}
+              options={categories.map(value => ({value}))}
+              onChange={value => {setCategory(value ?? ""); setOverwrite(false);}}
+              placeholder="选择已有分类或输入新名称" />
+            {!validCategory && <small role="alert">请输入 1–40 个字母、汉字、数字、下划线或连字符。</small>}
+            <div className="kb-row">
+              <Checkbox checked={overwrite} disabled={busy || readOnly}
+                onChange={e => setOverwrite(e.target.checked)}>覆盖该分类下的同名文档</Checkbox>
+              <Button type="primary" loading={uploading} onClick={upload}
+                disabled={!files.length || busy || !validCategory || readOnly || loading || !!loadError}>
+                {files.length ? `入库（${files.length}）` : "入库"}
+              </Button>
+            </div>
+          </div>
+          {warning && <Alert type="warning" showIcon message={warning} />}
+          {feedback && <Alert type="success" showIcon message={feedback} />}
+        </section>
 
-      {/* 上传区 */}
-      <section className="kb-section">
-        <span className="kb-section-title">上传文档</span>
-        <Upload.Dragger
-          className="kb-uploader"
-          accept={SUPPORTED_ACCEPT}
-          multiple
-          fileList={stagedFiles}
-          maxCount={10}
-          beforeUpload={() => false}
-          onChange={({ fileList }) => setStagedFiles(fileList)}
-        >
-          <p className="ant-upload-drag-icon">
-            <CloudUploadOutlined aria-hidden />
-          </p>
-          <p className="ant-upload-text">拖拽或点击选择文档</p>
-          <p className="ant-upload-hint">
-            支持 PDF / Word / Excel / Markdown / TXT / CSV，单文件 ≤ {KB_UPLOAD_MAX_MB} MB
-          </p>
-        </Upload.Dragger>
+        <section className="kb-section" aria-live="polite">
+          <div className="kb-row">
+            <h3>检索索引</h3>
+            <Button icon={<ReloadOutlined />} onClick={rebuildIndex} loading={starting || building}
+              disabled={busy || readOnly || !docs.length || !!statusError || !!loadError}>
+              {building ? "重建中" : rebuild?.status === "failed" ? "重试重建" : "重建索引"}
+            </Button>
+          </div>
+          {!loadError && library && !statusError && <div className="kb-meta">{status}
+            {rebuild?.status === "success" && !pending && docs.length > 0 && ` · ${rebuild.chunks} 个片段`}
+          </div>}
+          {building && <Progress percent={rebuild.progress} showInfo={false} status="active" />}
+          {rebuild?.status === "failed" && <Alert type="error" showIcon message={rebuild.last_error || "索引重建失败"} />}
+          {triggerError && <Alert type="warning" showIcon message={triggerError} />}
+          {statusError && <Alert type="warning" message={statusError}
+            action={<Button size="small" onClick={() => setRefresh(n=>n+1)}>刷新</Button>} />}
+        </section>
 
-        <Space className="kb-upload-options" direction="vertical" style={{ width: "100%" }}>
-          <AutoComplete
-            className="kb-category-input"
-            value={category}
-            onChange={(value) => setCategory(value)}
-            options={categoryOptions}
-            placeholder="知识库分类（可输入新建）"
-            filterOption={false}
-          />
-          <Checkbox checked={overwrite} onChange={(e) => setOverwrite(e.target.checked)}>
-            覆盖同名文档（默认拒绝同名同大小的重复上传）
-          </Checkbox>
-          <Button
-            type="primary"
-            icon={<CloudUploadOutlined aria-hidden />}
-            loading={uploading}
-            disabled={stagedFiles.length === 0}
-            onClick={handleUpload}
-          >
-            入库 {stagedFiles.length > 0 ? `(${stagedFiles.length})` : ""}
-          </Button>
-        </Space>
-      </section>
-
-      {/* 上传结果 */}
-      {accepted.length > 0 ? (
-        <Alert
-          className="kb-result-alert"
-          type="success"
-          showIcon
-          icon={<CheckCircleOutlined aria-hidden />}
-          message={`已入库 ${accepted.length} 个文档：${accepted.join("、")}`}
-        />
-      ) : null}
-      {rejected.map((item) => (
-        <Alert
-          key={item.name}
-          className="kb-result-alert"
-          type="error"
-          showIcon
-          message={`${item.name}：${item.reason}`}
-        />
-      ))}
-
-      {/* 重建索引 */}
-      <section className="kb-section">
-        <span className="kb-section-title">重建索引</span>
-        <Space className="kb-rebuild-actions" wrap>
-          <Button
-            icon={<ReloadOutlined aria-hidden />}
-            onClick={handleRebuild}
-            disabled={Boolean(building)}
-          >
-            {building ? "重建中…" : rebuild?.status === "failed" ? "重试重建" : "重建索引"}
-          </Button>
-          {rebuild && rebuild.status !== "idle" ? (
-            <span className="kb-rebuild-meta">
-              {building
-                ? `${STAGE_LABELS[rebuild.stage] || rebuild.stage} ${rebuild.progress}%`
-                : `${rebuild.docs} 份文档 / ${rebuild.chunks} 个片段`}
-            </span>
-          ) : null}
-        </Space>
-        {building ? (
-          <Progress
-            className="kb-progress"
-            percent={rebuild?.progress ?? 0}
-            status="active"
-            strokeColor={{ from: "#1677ff", to: "#36cfc9" }}
-          />
-        ) : null}
-        {rebuild?.status === "failed" ? (
-          <Alert
-            className="kb-result-alert"
-            type="error"
-            showIcon
-            message={`重建失败：${rebuild.last_error || "未知错误"}`}
-            description="修正问题后点击「重试重建」即可，重建是幂等操作。"
-          />
-        ) : null}
-      </section>
-
-      {/* 已入库文档 */}
-      <section className="kb-section">
-        <span className="kb-section-title">
-          已入库文档（{documents.length}）
-        </span>
-        {documents.length === 0 ? (
-          <Typography.Paragraph type="secondary">知识库暂无文档</Typography.Paragraph>
-        ) : (
-          <ul className="kb-doc-list">
-            {documents.map((doc) => (
-              <li key={`${doc.category}/${doc.name}`} className="kb-doc-item">
-                <span className="kb-doc-name" title={`${doc.category}/${doc.name}`}>
-                  {doc.name}
-                </span>
-                <span className="kb-doc-meta">
-                  <Tag>{doc.category}</Tag>
-                  <span>{formatSize(doc.size)}</span>
-                  <span>{formatTime(doc.mtime)}</span>
-                  {doc.indexed ? (
-                    <Tag color="success">已索引</Tag>
-                  ) : (
-                    <Tag color="warning">待重建</Tag>
-                  )}
-                </span>
-              </li>
-            ))}
-          </ul>
-        )}
-      </section>
+        <section className="kb-section">
+          <div className="kb-row">
+            <h3>已入库文档{library && `（${docs.length}）`}</h3>
+            <Button type="text" icon={<ReloadOutlined />} loading={loading}
+              onClick={() => { void reload(); setRefresh(n=>n+1); }}>刷新</Button>
+          </div>
+          {loadError ? <Alert type="error" showIcon message={loadError} /> :
+            loading && !library ? <span role="status">正在读取文档…</span> :
+            !docs.length ? <span className="kb-meta">还没有文档，上传后可在这里查看索引状态。</span> :
+            <>
+              <Input allowClear aria-label="搜索文档" prefix={<SearchOutlined />} placeholder="按文件名或分类搜索"
+                value={search} onChange={event=>setSearch(event.target.value)} />
+              {!visible.length && <span className="kb-meta">没有匹配的文档</span>}
+              <ul className="kb-doc-list">
+                {visible.map(doc => <li key={doc.category + "/" + doc.name}>
+                  <div className="kb-file-title"><FileTextOutlined /><span className="kb-doc-name">{doc.name}</span></div>
+                  <div className="kb-doc-meta">
+                    <Tag>{doc.category}</Tag><span>{formatSize(doc.size)}</span>
+                    <time>{dateFormat.format(doc.mtime * 1000)}</time>
+                    <Tag color={doc.indexed ? "success" : "warning"}>{doc.indexed ? "已索引" : "待重建"}</Tag>
+                  </div>
+                </li>)}
+              </ul>
+            </>}
+        </section>
+      </div>
     </Drawer>
   );
 }

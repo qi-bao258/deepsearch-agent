@@ -207,7 +207,9 @@ def guard_sql(
 
     # LIMIT 判定也基于剥离注释后的语句：
     # `SELECT * FROM t -- limit 5` 不会再命中注释里的 limit 而跳过注入
-    existing = re.search(r"\blimit\s+(\d+)\s*$", no_comments.strip(), flags=re.IGNORECASE)
+    existing = re.search(
+        r"\blimit\s+(\d+)\s*$", no_comments.strip(), flags=re.IGNORECASE
+    )
     if existing is None:
         return GuardedSQL(
             sql=f"{no_comments.strip()} LIMIT {max_rows}", limit_injected=True
@@ -217,6 +219,9 @@ def guard_sql(
         return GuardedSQL(sql=no_comments.strip(), limit_injected=False)
 
     clamped = re.sub(
-        r"\blimit\s+\d+\s*$", f"LIMIT {max_rows}", no_comments.strip(), flags=re.IGNORECASE
+        r"\blimit\s+\d+\s*$",
+        f"LIMIT {max_rows}",
+        no_comments.strip(),
+        flags=re.IGNORECASE,
     )
     return GuardedSQL(sql=clamped, limit_injected=True)
