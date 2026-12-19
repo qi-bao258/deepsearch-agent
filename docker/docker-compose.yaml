@@ -57,6 +57,7 @@ services:
       - ../.env
     environment:
       # 容器网络内访问数据库走服务名，覆盖 .env 里的 localhost
+      MODEL_KEYS_DIR: /app/model-keys
       MYSQL_HOST: mysql
       MYSQL_PORT: "3306"
     ports:
@@ -66,6 +67,7 @@ services:
       - app_output:/app/app/output
       - app_updated:/app/app/updated
       - app_logs:/app/logs
+      - model_keys:/app/model-keys
       # 知识库文档：默认复用镜像内置示例文档；要热更新文档可改为绑定挂载：
       # - ../docs/knowledge_base:/app/docs/knowledge_base
       - kb_docs:/app/docs/knowledge_base
@@ -78,4 +80,5 @@ volumes:
   app_output:
   app_updated:
   app_logs:
+  model_keys:
   kb_docs:

@@ -12,6 +12,10 @@
 
 ![用户管理](accounts.png)
 
+## 模型配置
+
+![管理员填写 API Key](model-keys.png)
+
 ## 推荐问题与输入框
 
 ![推荐问题与输入框](home.png)

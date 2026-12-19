@@ -60,7 +60,7 @@
 
 ![知识库文档、分类与索引管理](docs/screenshots/knowledge-admin.png)
 
-以上截图取自本地 Chrome，答复来自真实模型。[查看全部 11 张截图，包括多文件上传、使用说明与移动端](docs/screenshots/README.md)
+以上截图取自本地 Chrome，答复来自真实模型。[查看全部 12 张截图，包括多文件上传、使用说明与移动端](docs/screenshots/README.md)
 
 <a id="architecture"></a>
 
@@ -239,7 +239,19 @@ uv sync
 cp .env.example .env
 ```
 
-按本机实际服务与密钥修改 `.env`，关键项与默认值（完整清单见 `.env.example` 注释）：
+#### 在工作台填写 API Key
+
+启用 [MySQL 账号登录](docs/guide.md#accounts) 后，用管理员账号打开侧栏的 **模型配置**。核对服务域名，在对应输入框粘贴密钥并点击该行的 **保存**。新任务会立即使用新配置，所有用户共享。保存只检查格式，不会发起计费请求。
+
+<img src="docs/screenshots/model-keys.png" alt="模型配置面板，展示主模型、快速模型、向量模型、联网搜索和备用知识库的独立输入框" width="390">
+
+- 快速模型默认沿用主模型密钥，也可单独设置。向量模型和 Tavily 使用各自服务商的密钥。
+- 点击 **恢复默认配置** 可移除该项的网页设置，重新使用后端启动时的环境配置。模型名称和服务地址仍在后端设置。
+- 页面不会回显已保存的密钥。后端以明文保存到私有目录，请限制访问权限，远程访问使用 HTTPS。[查看存储位置和 Docker 配置](docs/guide.md#model-keys)
+
+#### 通过环境变量配置
+
+按实际服务修改 `.env`。下方密钥均为占位符，完整清单见 `.env.example`。
 
 ```bash
 # LLM 配置（OpenAI 兼容接口）
@@ -328,7 +340,7 @@ corepack pnpm dev
 
 ### 8. 登录与角色
 
-启用 MySQL 登录请参阅[账号初始化和权限管理](docs/guide.md#accounts)。使用独立账号库，普通用户不能访问知识库或管理成员。仅管理员开通账号。
+启用 MySQL 登录请参阅[账号初始化和权限管理](docs/guide.md#accounts)。使用独立账号库，普通用户不能访问知识库或管理成员。管理员可在侧栏的[模型配置](docs/screenshots/model-keys.png)中填写各服务的 API Key。仅管理员开通账号。
 
 - **关闭账号登录且未配置任何 token**（默认）：本机调试直接使用；知识库写端点（上传/重建）默认拒绝服务（`KB_UPLOAD_REQUIRE_AUTH=1`），如需本机免 token 调试请显式置 `0`
 - **配置了 `ADMIN_TOKEN` / `APP_AUTH_TOKEN`**：前端弹出登录门控，输入对应 token 进入
@@ -427,6 +439,9 @@ docker compose --env-file .env -f docker/docker-compose.yaml up -d --build
 | `GET /health` | 存活探针 |
 | `GET /health/ready` | 就绪探针，校验关键环境变量 |
 | `GET /api/auth/whoami` | 当前账号角色查询（`role` + `auth_enabled`，前端据此显隐管理入口） |
+| `GET /api/model-keys` | 仅账号管理员可查看模型、服务域名及配置来源，不返回密钥 |
+| `PUT /api/model-keys/{service}` | 更新指定服务的密钥，支持 `chat`、`fast`、`embedding`、`search`、`ragflow` |
+| `DELETE /api/model-keys/{service}` | 清除指定服务的网页设置，恢复默认配置 |
 | `POST /api/task` | 启动一次 DeepAgents 后台任务 |
 | `POST /api/task/{thread_id}/cancel` | 取消指定会话任务 |
 | `POST /api/upload` | 上传一个或多个文件到当前会话（单文件 50 MB 上限） |

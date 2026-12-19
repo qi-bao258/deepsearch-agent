@@ -95,11 +95,11 @@ def internet_search(
         except (InvalidAPIKeyError, ForbiddenError, UsageLimitExceededError) as e:
             # 鉴权/配额类错误重试没有意义，返回可读说明让模型停止尝试
             return (
-                f"网络搜索被服务端拒绝（{type(e).__name__}）：{e}。请换用其他信息来源。"
+                f"网络搜索被服务端拒绝（{type(e).__name__}）。请换用其他信息来源。"
             )
-        except BadRequestError as e:
+        except BadRequestError:
             # 参数错误重试同样无意义，提示模型修正查询词
-            return f"网络搜索请求参数不合法：{e}。请调整搜索关键词后重试。"
+            return "网络搜索请求参数不合法。请调整搜索关键词后重试。"
         except Exception as e:  # noqa: BLE001 —— 瞬时网络错误进入退避重试
             last_error = e
             if attempt < TAVILY_MAX_ATTEMPTS:
@@ -109,7 +109,8 @@ def internet_search(
                 time.sleep(backoff)
 
     return (
-        f"网络搜索失败（已重试 {TAVILY_MAX_ATTEMPTS} 次）：{last_error}。"
+        f"网络搜索失败（已重试 {TAVILY_MAX_ATTEMPTS} 次）："
+        f"{type(last_error).__name__}。"
         "可以稍后再试，或改用知识库检索。"
     )
 

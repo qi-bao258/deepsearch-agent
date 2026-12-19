@@ -41,6 +41,8 @@ def get_model(tier: str = "standard"):
 
     base_url = os.getenv("OPENAI_BASE_URL", "").strip().rstrip("/")
     key = os.getenv("OPENAI_API_KEY", "").strip()
+    if tier == "fast":
+        key = os.getenv("LLM_FAST_API_KEY", "").strip() or key
     if not key or not base_url:
         raise RuntimeError("请配置 OPENAI_BASE_URL 和 OPENAI_API_KEY")
     options = {}

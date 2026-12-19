@@ -64,8 +64,8 @@ COPY --chown=appuser:appuser docs/knowledge_base ./docs/knowledge_base
 # 关键点：server.py 在**模块导入期**就执行 output_dir.mkdir() / updated_dir.mkdir()，
 # app/infra/log.py 也会创建 logs 目录。若 appuser 对这三个路径没有写权限，
 # 容器会在导入阶段直接 CrashLoop，日志里看不到应用自身的报错。
-RUN mkdir -p /app/app/output /app/app/updated /app/logs \
-    && chown appuser:appuser /app/app/output /app/app/updated /app/logs
+RUN mkdir -p /app/app/output /app/app/updated /app/logs /app/model-keys \
+    && chown appuser:appuser /app/app/output /app/app/updated /app/logs /app/model-keys
 
 USER appuser
 

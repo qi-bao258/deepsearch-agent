@@ -141,3 +141,16 @@
 .user-row {display:flex; align-items:center; justify-content:space-between; gap:12px; padding:16px 0; border-bottom:1px solid var(--line); flex-wrap:wrap; overflow-wrap:anywhere}
 .user-row small {display:block; color:var(--muted); margin-top:5px}
 .user-actions {display:flex; gap:6px}
+
+.keys-panel .ant-drawer-body {padding:20px; background:#111421}
+.keys-note,.key-meta {font-size:13px; color:#b2b9d1; line-height:1.65; overflow-wrap:anywhere}
+.keys-note {margin:0 0 16px}
+.key-card {padding:16px; margin-bottom:14px; border:1px solid #343952; background:#1a1e2f; border-radius:14px}
+.key-input,.key-heading {display:flex; align-items:center; gap:10px; justify-content:space-between}
+.key-heading label {font-weight:600; font-size:15px}
+.key-heading .ant-tag {margin:0}
+.key-meta {margin:5px 0 12px}
+.key-input .ant-input-affix-wrapper {min-width:0; flex:1; background:#101321}
+.key-input .ant-btn,.key-input .ant-input-affix-wrapper {height:40px}
+.key-card .ant-btn-link {margin-top:8px; padding:0}
+@media(max-width:420px){.keys-panel .ant-drawer-body {padding:12px}.key-card {padding:12px}}

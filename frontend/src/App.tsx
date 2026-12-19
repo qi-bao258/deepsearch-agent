@@ -1,5 +1,5 @@
 import {
-  MenuOutlined, DeleteOutlined, SearchOutlined, CompassOutlined,
+  KeyOutlined, MenuOutlined, DeleteOutlined, SearchOutlined, CompassOutlined,
   BookOutlined,
   BranchesOutlined,
   CheckCircleOutlined,
@@ -18,6 +18,7 @@ import { HelpPanel } from "./components/HelpPanel";
 import { KnowledgeManager } from "./components/KnowledgeManager";
 import { LoginGate } from "./components/LoginGate";
 import type { LoginGateReason } from "./components/LoginGate";
+import { ModelKeys } from "./components/ModelKeys";
 import { Accounts } from "./components/Accounts";
 import { accountApi, getAuthWhoami } from "./lib/api";
 import {
@@ -178,6 +179,7 @@ export default function App() {
   }
 
   const [helpOpen, setHelpOpen] = useState(false);
+  const [keysOpen, setKeysOpen] = useState(false);
   const [kbOpen, setKbOpen] = useState(false);
   useEffect(() => {
     if (!kbOpen && !helpOpen) return;
@@ -405,6 +407,8 @@ export default function App() {
         </div>
 
         {/* 退出登录：立即撤销访问权限并回到登录门 */}
+        {account && role === "admin" && <Button className="account-entry" block icon={<KeyOutlined/>}
+          onClick={()=>{setMenu(false);setKeysOpen(true);}}>模型配置</Button>}
         {account && <Accounts {...account} role={role} signOut={signOut}/>}
         {authEnabled ? <Button className="logout-button" block icon={<LogoutOutlined aria-hidden />} onClick={handleLogout}>
           退出登录
@@ -485,6 +489,7 @@ export default function App() {
           document.querySelector<HTMLTextAreaElement>(".composer-shell textarea")?.focus();
         }} />
 
+      {keysOpen && account && role === "admin" && <ModelKeys onClose={()=>setKeysOpen(false)}/>}
       <KnowledgeManager authEnabled={authEnabled} onClose={() => setKbOpen(false)} open={kbOpen} />
 
     </div>

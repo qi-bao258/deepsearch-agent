@@ -45,7 +45,7 @@ from pydantic import BaseModel
 from starlette.concurrency import run_in_threadpool
 
 from app.agent.main_agent import run_deep_agent
-from app.api import accounts
+from app.api import accounts, model_keys
 from app.api.context import kb_allowed
 from app.api.monitor import manager
 from app.infra.log import logger
@@ -207,7 +207,13 @@ async def lifespan(_app: FastAPI):
     停机（P0-6 短期）：
     取消所有仍在执行的后台任务并等待退出，避免容器停止时留下半写文件。
     """
+    if accounts.enabled:
+        model_keys.store.load()
     report = validate_settings()
+    if accounts.enabled:
+        report["required_missing"] = [
+            k for k in report["required_missing"] if k not in model_keys.FIELDS.values()
+        ]
     if report["required_missing"]:
         raise RuntimeError(
             f"启动失败，缺失必需环境变量：{', '.join(report['required_missing'])}。"
@@ -288,7 +294,7 @@ async def principal(token):
 
 @app.exception_handler(RequestValidationError)
 async def validation_error(request, exc):
-    if request.url.path.startswith(("/api/auth/", "/api/users")):
+    if request.url.path.startswith(("/api/auth/", "/api/users", "/api/model-keys")):
         return JSONResponse({"detail": "请检查账号、密码长度与角色格式"}, 422)
     return await request_validation_exception_handler(request, exc)
 
@@ -460,6 +466,34 @@ async def whoami(request: Request):
     }
 
 
+@app.get("/api/model-keys")
+async def key_status(request: Request):
+    accounts.account(request, True)
+    return JSONResponse(
+        model_keys.store.status(), headers={"Cache-Control": "no-store"}
+    )
+
+
+def update_key(request, service, change):
+    accounts.account(request, True)
+    if (
+        any(not task.done() for task in active_tasks.values())
+        or local_kb.rebuild_running()
+    ):
+        raise HTTPException(409, "正在执行任务或重建索引，请结束后再保存")
+    return model_keys.store.update(service, change)
+
+
+@app.put("/api/model-keys/{service}")
+async def save_key(request: Request, service: str, change: model_keys.KeyChange):
+    return update_key(request, service, change)
+
+
+@app.delete("/api/model-keys/{service}")
+async def restore_key(request: Request, service: str):
+    return update_key(request, service, None)
+
+
 @app.post("/api/task")
 async def run_task(request: TaskRequest, http: Request):
     """
@@ -468,6 +502,8 @@ async def run_task(request: TaskRequest, http: Request):
     HTTP 请求只负责创建后台协程并立即返回，后续执行轨迹、子智能体调用和最终
     答案都会由 monitor 通过 `/ws/{thread_id}` 推送给同一会话的前端。
     """
+    if accounts.enabled and not os.getenv("OPENAI_API_KEY"):
+        raise HTTPException(503, "主模型缺少 API Key，请联系管理员在「模型配置」中填写")
     query = (request.query or "").strip()
     if not query:
         raise HTTPException(status_code=400, detail="query 不能为空")
